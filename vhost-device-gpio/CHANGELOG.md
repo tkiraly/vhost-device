@@ -3,6 +3,9 @@
 
 ### Added
 
+- vhost-device-gpio: `GpioDevice::wait_started()` and `wait_finished()` tell a
+  device when a thread waits for an interrupt on one of its lines
+
 - vhost-device-gpio: The `phys` feature, on by default, serves host gpiochips;
   without it the library builds without libgpiod
 

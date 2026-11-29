@@ -97,6 +97,17 @@ pub trait GpioDevice: Send + Sync + 'static {
     /// interrupt is enabled, so it should return before long once the
     /// interrupt is disabled.
     fn wait_for_interrupt(&self, gpio: u16) -> Result<bool>;
+
+    /// Called when the guest queues an interrupt buffer for a line, before
+    /// a thread starts waiting on it. Together with
+    /// [`GpioDevice::wait_finished()`] it lets a device know which lines
+    /// have a waiting thread, for instance to raise an interrupt only once
+    /// the thread is ready for it.
+    fn wait_started(&self, _gpio: u16) {}
+
+    /// Called when the thread that waited on a line has returned the
+    /// buffer to the guest, or dropped it, and ends.
+    fn wait_finished(&self, _gpio: u16) {}
 }
 
 #[cfg(all(feature = "phys", target_env = "gnu"))]
@@ -395,7 +406,7 @@ pub(crate) struct GpioState {
 #[derive(Debug)]
 pub struct GpioController<D: GpioDevice> {
     config: VirtioGpioConfig,
-    device: D,
+    pub(crate) device: D,
     state: Vec<RwLock<GpioState>>,
     gpio_names: String,
 }
@@ -510,6 +521,14 @@ impl<D: GpioDevice> GpioController<D> {
         self.device.set_irq_type(gpio, irq_type)?;
         state.irq_type = irq_type;
         Ok(())
+    }
+
+    pub(crate) fn wait_started(&self, gpio: u16) {
+        self.device.wait_started(gpio)
+    }
+
+    pub(crate) fn wait_finished(&self, gpio: u16) {
+        self.device.wait_finished(gpio)
     }
 
     pub(crate) fn wait_for_interrupt(&self, gpio: u16) -> Result<()> {
