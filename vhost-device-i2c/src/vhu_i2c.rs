@@ -42,7 +42,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ThisError)]
 /// Errors related to vhost-device-i2c daemon.
-pub(crate) enum Error {
+pub enum Error {
     #[error("Failed to handle event, didn't match EPOLLIN")]
     HandleEventNotEpollIn,
     #[error("Failed to handle unknown event")]
@@ -378,8 +378,8 @@ mod tests {
 
     use super::{Error, *};
     use crate::{
+        backend::AdapterConfig,
         i2c::tests::{update_rdwr_buf, verify_rdwr_buf, DummyDevice},
-        AdapterConfig,
     };
 
     // Prepares a single chain of descriptors
