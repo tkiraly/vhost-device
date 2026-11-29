@@ -16,10 +16,12 @@ use thiserror::Error as ThisError;
 use vhost_user_backend::VhostUserDaemon;
 use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
 
+#[cfg(all(feature = "phys", target_env = "gnu"))]
+use crate::gpio::PhysDevice;
 #[cfg(any(test, feature = "mock_gpio"))]
 use crate::mock_gpio::MockGpioDevice;
 use crate::{
-    gpio::{GpioController, GpioDevice, PhysDevice},
+    gpio::{GpioController, GpioDevice},
     vhu_gpio::VhostUserGpioBackend,
 };
 
@@ -174,6 +176,12 @@ pub fn start_device_backend<D: GpioDevice>(device: D, socket: PathBuf) -> Result
 
 /// Serves the configured devices, each on its own socket, until one of
 /// them fails.
+// Without the phys feature, a configuration of physical devices only
+// fails at once.
+#[cfg_attr(
+    not(any(feature = "phys", feature = "mock_gpio")),
+    allow(clippy::never_loop)
+)]
 pub fn start_backend(config: GpioConfiguration) -> Result<()> {
     let mut handles = Vec::new();
 
@@ -193,9 +201,16 @@ pub fn start_backend(config: GpioConfiguration) -> Result<()> {
             // other reason) we will bail out of the spawning and
             // propagate the error back to the caller.
             match cfg {
+                #[cfg(all(feature = "phys", target_env = "gnu"))]
                 GpioDeviceType::PhysicalDevice { id } => {
                     let controller = PhysDevice::open(id).map_err(Error::CouldNotOpenDevice)?;
                     start_device_backend(controller, socket.clone())?;
+                }
+                #[cfg(not(all(feature = "phys", target_env = "gnu")))]
+                GpioDeviceType::PhysicalDevice { .. } => {
+                    return Err(Error::CouldNotOpenDevice(
+                        crate::gpio::Error::GpioOperationFailed("built without the phys feature"),
+                    ));
                 }
                 #[cfg(any(test, feature = "mock_gpio"))]
                 GpioDeviceType::SimulatedDevice { num_gpios } => {
