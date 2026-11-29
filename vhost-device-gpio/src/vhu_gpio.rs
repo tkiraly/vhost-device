@@ -10,11 +10,11 @@ use std::{
     io::{self, Result as IoResult},
     mem::size_of,
     slice::from_raw_parts,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     thread::{spawn, JoinHandle},
 };
 
-use log::error;
+use log::{debug, error};
 use thiserror::Error as ThisError;
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
 use vhost_user_backend::{VhostUserBackendMut, VringRwLock, VringT};
@@ -160,6 +160,9 @@ fn send_event_response(
 pub struct VhostUserGpioBackend<D: GpioDevice> {
     controller: Arc<GpioController<D>>,
     handles: Arc<RwLock<Vec<Option<JoinHandle<()>>>>>,
+    /// Incremented each time the event queue is stopped. A waiting thread
+    /// answers only if it is unchanged since it took its buffer.
+    generation: Arc<Mutex<u64>>,
     event_idx: bool,
     exit_consumer: EventConsumer,
     exit_notifier: EventNotifier,
@@ -180,6 +183,7 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
         Ok(VhostUserGpioBackend {
             controller: Arc::new(controller),
             handles: Arc::new(RwLock::new(handles)),
+            generation: Arc::new(Mutex::new(0)),
             event_idx: false,
             exit_consumer,
             exit_notifier,
@@ -308,6 +312,8 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
         // Queue a thread to wait for and process the interrupt.
         let handles = self.handles.clone();
         let vring = vring.clone();
+        let generation = self.generation.clone();
+        let taken = *generation.lock().unwrap();
         controller.wait_started(gpio);
         *handle = Some(spawn(move || {
             let status = match controller.wait_for_interrupt(gpio) {
@@ -315,7 +321,16 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
                 _ => VIRTIO_GPIO_IRQ_STATUS_INVALID,
             };
 
-            send_event_response(&vring, desc_chain, addr, status);
+            // Once the event queue has been stopped, the buffer no longer
+            // belongs to the driver and its ring may be gone. The lock is
+            // held while answering so that a stop cannot come in between.
+            let current = generation.lock().unwrap();
+            if *current == taken {
+                send_event_response(&vring, desc_chain, addr, status);
+            } else {
+                debug!("Dropping event buffer of gpio {gpio}: event queue was stopped");
+            }
+            drop(current);
             handles.write().unwrap()[gpio as usize] = None;
             controller.wait_finished(gpio);
         }));
@@ -503,6 +518,30 @@ impl<D: 'static + GpioDevice + Sync + Send> VhostUserBackendMut for VhostUserGpi
             _ => {
                 return Err(Error::HandleEventUnknown.into());
             }
+        }
+        Ok(())
+    }
+
+    fn stop_vring(&mut self, queue_index: u32) -> IoResult<()> {
+        if queue_index != u32::from(EVENT_QUEUE) {
+            return Ok(());
+        }
+
+        // A stopped event queue (VHOST_USER_GET_VRING_BASE, e.g. on a device
+        // reset) takes the buffers away from the device, and the driver
+        // sets the interrupt types again before queueing new ones. Disable
+        // the interrupts and end the waiting threads without answering.
+        *self.generation.lock().unwrap() += 1;
+        self.controller.reset_irqs();
+        let waiting: Vec<_> = self
+            .handles
+            .write()
+            .unwrap()
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect();
+        for handle in waiting {
+            let _ = handle.join();
         }
         Ok(())
     }
@@ -984,6 +1023,119 @@ mod tests {
         } {}
 
         validate_desc_chains(desc_chains, VIRTIO_GPIO_IRQ_STATUS_VALID, None);
+    }
+
+    // Sets up `gpio` for interrupts and queues an event buffer for it, whose
+    // status byte is set to 0xff beforehand. The mock device never reports
+    // an interrupt, so the buffer stays with the waiting thread.
+    fn queue_waiting_event(
+        backend: &mut VhostUserGpioBackend<MockGpioDevice>,
+        vring: &VringRwLock,
+        gpio: u16,
+    ) -> GpioDescriptorChain {
+        for (rtype, value) in [
+            (
+                VIRTIO_GPIO_MSG_SET_DIRECTION,
+                VIRTIO_GPIO_DIRECTION_IN as u32,
+            ),
+            (
+                VIRTIO_GPIO_MSG_IRQ_TYPE,
+                VIRTIO_GPIO_IRQ_TYPE_EDGE_BOTH as u32,
+            ),
+        ] {
+            let desc_chains = vec![prepare_request_desc_chain(
+                GuestAddress(0),
+                rtype,
+                gpio,
+                value,
+                1,
+            )];
+            backend
+                .process_requests(desc_chains.clone(), vring)
+                .unwrap();
+            validate_desc_chains(desc_chains, VIRTIO_GPIO_STATUS_OK, Some(vec![0]));
+        }
+
+        let desc_chain = prepare_event_desc_chain(GuestAddress(0), gpio);
+        let descriptors: Vec<_> = desc_chain.clone().collect();
+        desc_chain
+            .memory()
+            .write_obj(0xffu8, descriptors[1].addr())
+            .unwrap();
+        backend
+            .process_events(vec![desc_chain.clone()], vring)
+            .unwrap();
+        assert!(backend.handles.read().unwrap()[gpio as usize].is_some());
+        desc_chain
+    }
+
+    fn event_status(desc_chain: &GpioDescriptorChain) -> u8 {
+        let descriptors: Vec<_> = desc_chain.clone().collect();
+        desc_chain
+            .memory()
+            .read_obj::<u8>(descriptors[1].addr())
+            .unwrap()
+    }
+
+    #[test]
+    fn test_gpio_disable_irq_ends_wait() {
+        const NGPIO: u16 = 8;
+        const GPIO: u16 = 5;
+        let mut device = MockGpioDevice::new(NGPIO);
+        device.wait_for_irq_result = Ok(false);
+        let controller = GpioController::new(device).unwrap();
+        let mut backend = VhostUserGpioBackend::new(controller).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = VringRwLock::new(mem, 0x1000).unwrap();
+        let event = queue_waiting_event(&mut backend, &vring, GPIO);
+
+        // Disabling the interrupt returns the buffer as invalid.
+        let desc_chains = vec![prepare_request_desc_chain(
+            GuestAddress(0),
+            VIRTIO_GPIO_MSG_IRQ_TYPE,
+            GPIO,
+            VIRTIO_GPIO_IRQ_TYPE_NONE as u32,
+            1,
+        )];
+        backend
+            .process_requests(desc_chains.clone(), &vring)
+            .unwrap();
+        validate_desc_chains(desc_chains, VIRTIO_GPIO_STATUS_OK, Some(vec![0]));
+
+        while backend.handles.read().unwrap()[GPIO as usize].is_some() {}
+        assert_eq!(event_status(&event), VIRTIO_GPIO_IRQ_STATUS_INVALID);
+    }
+
+    #[test]
+    fn test_gpio_stop_event_queue() {
+        const NGPIO: u16 = 8;
+        const GPIO: u16 = 5;
+        let mut device = MockGpioDevice::new(NGPIO);
+        device.wait_for_irq_result = Ok(false);
+        let controller = GpioController::new(device).unwrap();
+        let mut backend = VhostUserGpioBackend::new(controller).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = VringRwLock::new(mem, 0x1000).unwrap();
+        let event = queue_waiting_event(&mut backend, &vring, GPIO);
+
+        // Stopping the request queue leaves the waiting thread alone.
+        backend.stop_vring(REQUEST_QUEUE.into()).unwrap();
+        assert!(backend.handles.read().unwrap()[GPIO as usize].is_some());
+
+        // Stopping the event queue ends it without touching the buffer, and
+        // disables the interrupt.
+        backend.stop_vring(EVENT_QUEUE.into()).unwrap();
+        assert!(backend.handles.read().unwrap()[GPIO as usize].is_none());
+        assert_eq!(event_status(&event), 0xff);
+        assert_eq!(backend.controller.irq_type(GPIO), VIRTIO_GPIO_IRQ_TYPE_NONE);
+
+        // The driver can set the interrupt type again and queue a new buffer.
+        queue_waiting_event(&mut backend, &vring, GPIO);
+        backend.stop_vring(EVENT_QUEUE.into()).unwrap();
     }
 
     #[test]

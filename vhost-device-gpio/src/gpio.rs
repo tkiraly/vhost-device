@@ -531,9 +531,28 @@ impl<D: GpioDevice> GpioController<D> {
         self.device.wait_finished(gpio)
     }
 
+    /// Disables the interrupt of every line, as a device reset requires:
+    /// the driver sets the interrupt types again afterwards.
+    pub(crate) fn reset_irqs(&self) {
+        for gpio in 0..self.num_gpios() {
+            let state = &mut self.state[gpio as usize].write().unwrap();
+            if state.irq_type == VIRTIO_GPIO_IRQ_TYPE_NONE {
+                continue;
+            }
+            if let Err(e) = self.device.set_irq_type(gpio, VIRTIO_GPIO_IRQ_TYPE_NONE) {
+                log::error!("Failed to disable interrupt of gpio {gpio}: {e}");
+            }
+            state.irq_type = VIRTIO_GPIO_IRQ_TYPE_NONE;
+        }
+    }
+
     pub(crate) fn wait_for_interrupt(&self, gpio: u16) -> Result<()> {
         loop {
             if !self.device.wait_for_interrupt(gpio)? {
+                // The interrupt may have been disabled while waiting.
+                if self.irq_type(gpio) == VIRTIO_GPIO_IRQ_TYPE_NONE {
+                    return Err(Error::GpioIrqNotEnabled);
+                }
                 continue;
             }
 

@@ -155,11 +155,12 @@ impl GpioDevice for MockGpioDevice {
     }
 
     fn wait_for_interrupt(&self, _gpio: u16) -> Result<bool> {
-        if self.wait_for_irq_result.is_err() {
-            return self.wait_for_irq_result;
+        // Ok(false) stands for a wait that timed out without an event.
+        if self.wait_for_irq_result == Ok(false) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
 
-        Ok(true)
+        self.wait_for_irq_result
     }
 
     fn wait_started(&self, _gpio: u16) {
