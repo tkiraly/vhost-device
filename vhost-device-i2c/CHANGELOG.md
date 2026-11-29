@@ -5,6 +5,8 @@
 
 ### Changed
 
+- vhost-device-i2c: Split into a library crate and a binary crate
+
 ### Fixed
 
 ### Deprecated
