@@ -102,8 +102,9 @@ struct VirtioI2cInHdr {
 // reading its content from byte array.
 unsafe impl ByteValued for VirtioI2cInHdr {}
 
-pub(crate) struct VhostUserI2cBackend<D: I2cDevice> {
-    i2c_map: Arc<I2cMap<D>>,
+/// The vhost-user backend serving an [`I2cBus`].
+pub struct VhostUserI2cBackend<B: I2cBus> {
+    bus: Arc<B>,
     event_idx: bool,
     exit_consumer: EventConsumer,
     exit_notifier: EventNotifier,
@@ -112,12 +113,14 @@ pub(crate) struct VhostUserI2cBackend<D: I2cDevice> {
 
 type I2cDescriptorChain = DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap<()>>>;
 
-impl<D: I2cDevice> VhostUserI2cBackend<D> {
-    pub fn new(i2c_map: Arc<I2cMap<D>>) -> Result<Self> {
+impl<B: I2cBus> VhostUserI2cBackend<B> {
+    /// Creates a backend serving `bus`, which may be shared with other
+    /// backends.
+    pub fn new(bus: Arc<B>) -> Result<Self> {
         let (exit_consumer, exit_notifier) = new_event_consumer_and_notifier(EventFlag::NONBLOCK)
             .map_err(|_| Error::EventFdFailed)?;
         Ok(VhostUserI2cBackend {
-            i2c_map,
+            bus,
             event_idx: false,
             exit_consumer,
             exit_notifier,
@@ -218,16 +221,21 @@ impl<D: I2cDevice> VhostUserI2cBackend<D> {
             });
         }
 
-        let in_hdr = {
-            VirtioI2cInHdr {
-                status: match self.i2c_map.transfer(&mut reqs) {
-                    Ok(()) => VIRTIO_I2C_MSG_OK,
-                    Err(_) => VIRTIO_I2C_MSG_ERR,
-                },
-            }
+        // The messages before the first failed one completed (virtio spec,
+        // I2C Adapter Device, Device Operation: Operation Status).
+        let completed = match self.bus.transfer(&mut reqs) {
+            Ok(()) => reqs.len(),
+            Err(e) => e.completed,
         };
 
         for (i, desc_chain) in requests.iter().enumerate() {
+            let in_hdr = VirtioI2cInHdr {
+                status: if i < completed {
+                    VIRTIO_I2C_MSG_OK
+                } else {
+                    VIRTIO_I2C_MSG_ERR
+                },
+            };
             let descriptors: Vec<_> = desc_chain.clone().collect();
             let desc_in_hdr = descriptors[descriptors.len() - 1];
             let mut len = size_of::<VirtioI2cInHdr>() as u32;
@@ -283,7 +291,7 @@ impl<D: I2cDevice> VhostUserI2cBackend<D> {
 }
 
 /// VhostUserBackendMut trait methods
-impl<D: 'static + I2cDevice + Sync + Send> VhostUserBackendMut for VhostUserI2cBackend<D> {
+impl<B: I2cBus> VhostUserBackendMut for VhostUserI2cBackend<B> {
     type Vring = VringRwLock;
     type Bitmap = ();
 
@@ -541,6 +549,57 @@ mod tests {
             .unwrap()
             .next()
             .unwrap()
+    }
+
+    // A bus whose transfers fail after their first `completed` messages.
+    struct FailingBus {
+        completed: usize,
+    }
+
+    impl I2cBus for FailingBus {
+        fn transfer(&self, reqs: &mut [I2cReq]) -> std::result::Result<(), TransferError> {
+            if reqs.len() <= self.completed {
+                return Ok(());
+            }
+            Err(TransferError {
+                completed: self.completed,
+            })
+        }
+    }
+
+    fn status(desc_chain: &I2cDescriptorChain) -> u8 {
+        let descriptors: Vec<_> = desc_chain.clone().collect();
+        desc_chain
+            .memory()
+            .read_obj::<VirtioI2cInHdr>(descriptors[descriptors.len() - 1].addr())
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn process_requests_partial_failure() {
+        let backend = VhostUserI2cBackend::new(Arc::new(FailingBus { completed: 1 })).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = VringRwLock::new(mem, 0x1000).unwrap();
+
+        // The message before the failure completed, the failed one and the
+        // one after it did not.
+        let mut buf: Vec<Vec<u8>> = vec![vec![0; 30]; 3];
+        let desc_chains = vec![
+            prepare_desc_chain(GuestAddress(0), &mut buf[0], 0, 4),
+            prepare_desc_chain(GuestAddress(0), &mut buf[1], VIRTIO_I2C_FLAGS_M_RD, 4),
+            prepare_desc_chain(GuestAddress(0), &mut buf[2], 0, 4),
+        ];
+        backend
+            .process_requests(desc_chains.clone(), &vring)
+            .unwrap();
+        let statuses: Vec<u8> = desc_chains.iter().map(status).collect();
+        assert_eq!(
+            statuses,
+            vec![VIRTIO_I2C_MSG_OK, VIRTIO_I2C_MSG_ERR, VIRTIO_I2C_MSG_ERR]
+        );
     }
 
     #[test]
