@@ -16,7 +16,7 @@ use vm_memory::{ByteValued, Le16, Le32};
 
 use crate::virtio_gpio::*;
 
-pub(crate) type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Copy, Clone, Debug, PartialEq, ThisError)]
 /// Errors related to low level gpio helpers
@@ -45,8 +45,7 @@ pub enum Error {
     GpioOldIrqTypeValid(u16),
     #[error("Gpio line-request not configured")]
     GpioLineRequestNotConfigured,
-    #[cfg(test)]
-    #[error("Gpio test Operation failed {0}")]
+    #[error("Gpio operation failed: {0}")]
     GpioOperationFailed(&'static str),
 }
 
@@ -63,25 +62,36 @@ pub(crate) struct VirtioGpioConfig {
 // reading its content from byte array.
 unsafe impl ByteValued for VirtioGpioConfig {}
 
-/// Trait that represents an GPIO Device.
+/// The GPIO lines a backend serves to the guest.
 ///
-/// This trait is introduced for development purposes only, and should not
-/// be used outside of this crate. The purpose of this trait is to provide a
-/// mock implementation for the GPIO driver so that we can test the GPIO
-/// functionality without the need of a physical device.
-pub(crate) trait GpioDevice: Send + Sync + 'static {
-    fn open(device: u32) -> Result<Self>
-    where
-        Self: Sized;
-
+/// The physical device implements it for a host gpiochip, and a mock one
+/// for the tests. Another crate can implement it to serve lines that are
+/// not on the host, and serve them with [`GpioController`] and
+/// [`crate::VhostUserGpioBackend`]. `gpio` is always below
+/// [`GpioDevice::num_gpios()`], and the values are those of the virtio
+/// specification ([`crate::virtio_gpio`]).
+pub trait GpioDevice: Send + Sync + 'static {
+    /// The number of lines.
     fn num_gpios(&self) -> Result<u16>;
+    /// The name of a line, which may be empty.
     fn gpio_name(&self, gpio: u16) -> Result<String>;
+    /// The direction of a line, a `VIRTIO_GPIO_DIRECTION_*` value.
     fn direction(&self, gpio: u16) -> Result<u8>;
+    /// Sets the direction of a line, and its value if `dir` is
+    /// `VIRTIO_GPIO_DIRECTION_OUT`.
     fn set_direction(&self, gpio: u16, dir: u8, value: u32) -> Result<()>;
+    /// The value of a line, 0 or 1.
     fn value(&self, gpio: u16) -> Result<u8>;
+    /// Sets the value of an output line, 0 or 1.
     fn set_value(&self, gpio: u16, value: u32) -> Result<()>;
 
+    /// Sets the interrupt type of a line, a `VIRTIO_GPIO_IRQ_TYPE_*` value.
+    /// `VIRTIO_GPIO_IRQ_TYPE_NONE` disables it.
     fn set_irq_type(&self, gpio: u16, value: u16) -> Result<()>;
+    /// Waits for an interrupt on a line for a while: true if one came,
+    /// false on a timeout. It is called again on a timeout, as long as the
+    /// interrupt is enabled, so it should return before long once the
+    /// interrupt is disabled.
     fn wait_for_interrupt(&self, gpio: u16) -> Result<bool>;
 }
 
@@ -97,11 +107,9 @@ pub(crate) struct PhysDevice {
     state: Vec<Mutex<PhysLineState>>,
 }
 
-impl GpioDevice for PhysDevice {
-    fn open(device: u32) -> Result<Self>
-    where
-        Self: Sized,
-    {
+impl PhysDevice {
+    /// Opens /dev/gpiochip`device`.
+    pub(crate) fn open(device: u32) -> Result<Self> {
         let path = format!("/dev/gpiochip{device}");
         let chip = chip::Chip::open(&path).map_err(Error::GpiodFailed)?;
         let ngpio = chip.info().map_err(Error::GpiodFailed)?.num_lines() as u16;
@@ -121,7 +129,9 @@ impl GpioDevice for PhysDevice {
             state,
         })
     }
+}
 
+impl GpioDevice for PhysDevice {
     fn num_gpios(&self) -> Result<u16> {
         Ok(self.ngpio)
     }
@@ -373,8 +383,9 @@ pub(crate) struct GpioState {
     pub irq_type: u16,
 }
 
+/// The state of the lines of a [`GpioDevice`] as the guest sees them.
 #[derive(Debug)]
-pub(crate) struct GpioController<D: GpioDevice> {
+pub struct GpioController<D: GpioDevice> {
     config: VirtioGpioConfig,
     device: D,
     state: Vec<RwLock<GpioState>>,
@@ -382,8 +393,8 @@ pub(crate) struct GpioController<D: GpioDevice> {
 }
 
 impl<D: GpioDevice> GpioController<D> {
-    // Creates a new controller corresponding to `device`.
-    pub(crate) fn new(device: D) -> Result<GpioController<D>> {
+    /// Creates a new controller corresponding to `device`.
+    pub fn new(device: D) -> Result<GpioController<D>> {
         let ngpio = device.num_gpios()?;
 
         // The gpio's name can be of any length, we are just trying to allocate
