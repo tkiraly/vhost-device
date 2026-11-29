@@ -153,7 +153,8 @@ impl GpioConfiguration {
     }
 }
 
-fn start_device_backend<D: GpioDevice>(device: D, socket: PathBuf) -> Result<()> {
+/// Serves `device` on `socket` until the frontend disconnects.
+pub fn start_device_backend<D: GpioDevice>(device: D, socket: PathBuf) -> Result<()> {
     let controller = GpioController::new(device).map_err(Error::CouldNotCreateGpioController)?;
     let backend = Arc::new(RwLock::new(
         VhostUserGpioBackend::new(controller).map_err(Error::CouldNotCreateBackend)?,
@@ -198,7 +199,7 @@ pub fn start_backend(config: GpioConfiguration) -> Result<()> {
                 }
                 #[cfg(any(test, feature = "mock_gpio"))]
                 GpioDeviceType::SimulatedDevice { num_gpios } => {
-                    let controller = MockGpioDevice::open(num_gpios).unwrap(); // cannot fail
+                    let controller = MockGpioDevice::new(num_gpios.try_into().unwrap());
                     start_device_backend(controller, socket.clone())?;
                 }
             };

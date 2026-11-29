@@ -51,7 +51,7 @@ const NUM_QUEUES: usize = 2;
 const REQUEST_QUEUE: u16 = 0;
 const EVENT_QUEUE: u16 = 1;
 
-type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Copy, Clone, Debug, PartialEq, ThisError)]
 /// Errors related to vhost-device-gpio-daemon.
@@ -156,7 +156,8 @@ fn send_event_response(
     }
 }
 
-pub(crate) struct VhostUserGpioBackend<D: GpioDevice> {
+/// The vhost-user backend serving the lines of a [`GpioController`].
+pub struct VhostUserGpioBackend<D: GpioDevice> {
     controller: Arc<GpioController<D>>,
     handles: Arc<RwLock<Vec<Option<JoinHandle<()>>>>>,
     event_idx: bool,
@@ -168,7 +169,8 @@ pub(crate) struct VhostUserGpioBackend<D: GpioDevice> {
 type GpioDescriptorChain = DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap<()>>>;
 
 impl<D: GpioDevice> VhostUserGpioBackend<D> {
-    pub(crate) fn new(controller: GpioController<D>) -> Result<Self> {
+    /// Creates a backend serving the lines of `controller`.
+    pub fn new(controller: GpioController<D>) -> Result<Self> {
         // Can't set a vector to all None easily
         let mut handles: Vec<Option<JoinHandle<()>>> = Vec::new();
         handles.resize_with(controller.num_gpios() as usize, || None);

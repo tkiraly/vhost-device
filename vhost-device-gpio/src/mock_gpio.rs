@@ -60,13 +60,6 @@ impl MockGpioDevice {
 }
 
 impl GpioDevice for MockGpioDevice {
-    fn open(ngpios: u32) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        Ok(MockGpioDevice::new(ngpios.try_into().unwrap()))
-    }
-
     fn num_gpios(&self) -> Result<u16> {
         if self.num_gpios_result.is_err() {
             return self.num_gpios_result;
