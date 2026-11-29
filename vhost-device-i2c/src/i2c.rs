@@ -17,8 +17,8 @@ use log::info;
 use thiserror::Error as ThisError;
 use vmm_sys_util::errno::Error as IoError;
 
-use super::AdapterConfig;
-use crate::AdapterIdentifier;
+use crate::backend::AdapterConfig;
+use crate::backend::AdapterIdentifier;
 
 // The type of the `req` parameter is different for the `musl` library. This
 // will enable successful build for other non-musl libraries.
@@ -31,7 +31,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Copy, Clone, Debug, PartialEq, ThisError)]
 /// Errors related to low level i2c helpers
-pub(crate) enum Error {
+pub enum Error {
     #[error("Incorrect message length for {0} operation: {1}")]
     MessageLengthInvalid(&'static str, usize),
     #[error("Invalid SMBUS command: {0}")]
@@ -619,7 +619,7 @@ pub(crate) mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
-    use crate::DeviceConfig;
+    use crate::backend::DeviceConfig;
 
     // Update read-buffer of each write-buffer with index + 1 value.
     pub fn update_rdwr_buf(buf: &mut [u8]) {
