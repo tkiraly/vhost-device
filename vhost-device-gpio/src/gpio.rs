@@ -496,6 +496,10 @@ impl<D: GpioDevice> GpioController<D> {
     pub(crate) fn wait_for_interrupt(&self, gpio: u16) -> Result<()> {
         loop {
             if !self.device.wait_for_interrupt(gpio)? {
+                // The interrupt may have been disabled while waiting.
+                if self.irq_type(gpio) == VIRTIO_GPIO_IRQ_TYPE_NONE {
+                    return Err(Error::GpioIrqNotEnabled);
+                }
                 continue;
             }
 

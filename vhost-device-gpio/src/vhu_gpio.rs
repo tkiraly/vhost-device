@@ -972,6 +972,89 @@ mod tests {
         validate_desc_chains(desc_chains, VIRTIO_GPIO_IRQ_STATUS_VALID, None);
     }
 
+    // Sets up `gpio` for interrupts and queues an event buffer for it, whose
+    // status byte is set to 0xff beforehand. The mock device never reports
+    // an interrupt, so the buffer stays with the waiting thread.
+    fn queue_waiting_event(
+        backend: &mut VhostUserGpioBackend<MockGpioDevice>,
+        vring: &VringRwLock,
+        gpio: u16,
+    ) -> GpioDescriptorChain {
+        for (rtype, value) in [
+            (
+                VIRTIO_GPIO_MSG_SET_DIRECTION,
+                VIRTIO_GPIO_DIRECTION_IN as u32,
+            ),
+            (
+                VIRTIO_GPIO_MSG_IRQ_TYPE,
+                VIRTIO_GPIO_IRQ_TYPE_EDGE_BOTH as u32,
+            ),
+        ] {
+            let desc_chains = vec![prepare_request_desc_chain(
+                GuestAddress(0),
+                rtype,
+                gpio,
+                value,
+                1,
+            )];
+            backend
+                .process_requests(desc_chains.clone(), vring)
+                .unwrap();
+            validate_desc_chains(desc_chains, VIRTIO_GPIO_STATUS_OK, Some(vec![0]));
+        }
+
+        let desc_chain = prepare_event_desc_chain(GuestAddress(0), gpio);
+        let descriptors: Vec<_> = desc_chain.clone().collect();
+        desc_chain
+            .memory()
+            .write_obj(0xffu8, descriptors[1].addr())
+            .unwrap();
+        backend
+            .process_events(vec![desc_chain.clone()], vring)
+            .unwrap();
+        assert!(backend.handles.read().unwrap()[gpio as usize].is_some());
+        desc_chain
+    }
+
+    fn event_status(desc_chain: &GpioDescriptorChain) -> u8 {
+        let descriptors: Vec<_> = desc_chain.clone().collect();
+        desc_chain
+            .memory()
+            .read_obj::<u8>(descriptors[1].addr())
+            .unwrap()
+    }
+
+    #[test]
+    fn test_gpio_disable_irq_ends_wait() {
+        const NGPIO: u16 = 8;
+        const GPIO: u16 = 5;
+        let mut device = MockGpioDevice::new(NGPIO);
+        device.wait_for_irq_result = Ok(false);
+        let controller = GpioController::new(device).unwrap();
+        let mut backend = VhostUserGpioBackend::new(controller).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = VringRwLock::new(mem, 0x1000).unwrap();
+        let event = queue_waiting_event(&mut backend, &vring, GPIO);
+
+        // Disabling the interrupt returns the buffer as invalid.
+        let desc_chains = vec![prepare_request_desc_chain(
+            GuestAddress(0),
+            VIRTIO_GPIO_MSG_IRQ_TYPE,
+            GPIO,
+            VIRTIO_GPIO_IRQ_TYPE_NONE as u32,
+            1,
+        )];
+        backend
+            .process_requests(desc_chains.clone(), &vring)
+            .unwrap();
+        validate_desc_chains(desc_chains, VIRTIO_GPIO_STATUS_OK, Some(vec![0]));
+
+        while backend.handles.read().unwrap()[GPIO as usize].is_some() {}
+        assert_eq!(event_status(&event), VIRTIO_GPIO_IRQ_STATUS_INVALID);
+    }
+
     #[test]
     fn test_gpio_process_events_failure() {
         const NGPIO: u16 = 256;
