@@ -88,7 +88,9 @@ const I2C_FUNC_SMBUS_ALL: u64 =
     I2C_FUNC_SMBUS_BYTE | I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_WORD_DATA;
 
 /// I2C protocol definitions
-pub(crate) const I2C_M_RD: u16 = 0x0001; // read data, from slave to master
+///
+/// The flag of a read message in [`I2cReq::flags`], from slave to master.
+pub const I2C_M_RD: u16 = 0x0001;
 
 /// Copied (partially) from Linux's `include/uapi/linux/i2c.h`
 ///
@@ -298,12 +300,31 @@ impl SmbusMsg {
     }
 }
 
-/// I2C definitions
-pub(crate) struct I2cReq {
+/// One message of a transfer.
+pub struct I2cReq {
+    /// The 7-bit address of the client.
     pub addr: u16,
+    /// [`I2C_M_RD`] for a read message, 0 for a write.
     pub flags: u16,
+    /// The length of the message.
     pub len: u16,
+    /// The data written, or the place for the data read.
     pub buf: Vec<u8>,
+}
+
+/// A transfer that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferError;
+
+/// What a backend hands the guest's transfers to.
+///
+/// The host adapters implement it, through `I2cMap`. Another crate can
+/// implement it to serve clients that are not on the host, and serve them
+/// with [`crate::vhu_i2c::VhostUserI2cBackend`].
+pub trait I2cBus: Send + Sync + 'static {
+    /// Performs the messages of a transfer, in order, filling the buffers
+    /// of the read messages.
+    fn transfer(&self, reqs: &mut [I2cReq]) -> std::result::Result<(), TransferError>;
 }
 
 /// Trait that represents an I2C Device.
@@ -611,6 +632,12 @@ impl<D: I2cDevice> I2cMap<D> {
         // Set device's address
         adapter.set_device_addr(device as usize)?;
         adapter.transfer(reqs)
+    }
+}
+
+impl<D: 'static + I2cDevice + Send + Sync> I2cBus for I2cMap<D> {
+    fn transfer(&self, reqs: &mut [I2cReq]) -> std::result::Result<(), TransferError> {
+        I2cMap::transfer(self, reqs).map_err(|_| TransferError)
     }
 }
 
