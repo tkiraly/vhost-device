@@ -5,11 +5,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0 or BSD-3-Clause
 
+use std::sync::RwLock;
+#[cfg(all(feature = "phys", target_env = "gnu"))]
 use std::{
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
+#[cfg(all(feature = "phys", target_env = "gnu"))]
 use libgpiod::{chip, line, request, Error as LibGpiodError};
 use thiserror::Error as ThisError;
 use vm_memory::{ByteValued, Le16, Le32};
@@ -29,6 +32,7 @@ pub enum Error {
     GpioValueInvalid(u32),
     #[error("Invalid gpio message type: {0}")]
     GpioMessageInvalid(u16),
+    #[cfg(all(feature = "phys", target_env = "gnu"))]
     #[error("Gpiod operation failed {0:?}")]
     GpiodFailed(LibGpiodError),
     #[error("Gpio irq type invalid {0}")]
@@ -96,18 +100,21 @@ pub trait GpioDevice: Send + Sync + 'static {
     fn wait_finished(&self, _gpio: u16) {}
 }
 
+#[cfg(all(feature = "phys", target_env = "gnu"))]
 pub(crate) struct PhysLineState {
     // See wait_for_interrupt() for explanation of Arc.
     request: Option<Arc<Mutex<request::Request>>>,
     buffer: Option<request::Buffer>,
 }
 
+#[cfg(all(feature = "phys", target_env = "gnu"))]
 pub(crate) struct PhysDevice {
     chip: Mutex<chip::Chip>,
     ngpio: u16,
     state: Vec<Mutex<PhysLineState>>,
 }
 
+#[cfg(all(feature = "phys", target_env = "gnu"))]
 impl PhysDevice {
     pub(crate) fn open(device: u32) -> Result<Self> {
         let path = format!("/dev/gpiochip{device}");
@@ -131,6 +138,7 @@ impl PhysDevice {
     }
 }
 
+#[cfg(all(feature = "phys", target_env = "gnu"))]
 impl GpioDevice for PhysDevice {
     fn num_gpios(&self) -> Result<u16> {
         Ok(self.ngpio)

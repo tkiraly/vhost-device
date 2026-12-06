@@ -9,6 +9,9 @@
 - `GpioDevice::wait_started()` and `wait_finished()` tell a
   device when a thread waits for an interrupt on one of its lines
 
+- The `phys` feature, on by default, serves host gpiochips through
+  libgpiod; without it the library builds without libgpiod
+
 ### Changed
 
 - Split into a library crate and a binary crate

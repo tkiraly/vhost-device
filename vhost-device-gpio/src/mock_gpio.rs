@@ -67,6 +67,8 @@ impl MockGpioDevice {
         }
     }
 
+    // Only start_backend() opens devices by number.
+    #[cfg(all(feature = "phys", target_env = "gnu"))]
     pub(crate) fn open(ngpios: u32) -> Result<Self> {
         Ok(MockGpioDevice::new(ngpios.try_into().unwrap()))
     }

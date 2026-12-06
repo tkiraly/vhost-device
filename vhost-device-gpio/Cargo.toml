@@ -12,8 +12,15 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
+default = ["phys"]
+phys = ["dep:libgpiod"]
 xen = ["vm-memory/xen", "vhost/xen", "vhost-user-backend/xen"]
 mock_gpio = []
+
+[[bin]]
+name = "vhost-device-gpio"
+path = "src/main.rs"
+required-features = ["phys"]
 
 [dependencies]
 clap = { version = "4.6",  features = ["derive"] }
@@ -29,7 +36,7 @@ vm-memory = { workspace = true }
 vmm-sys-util = { workspace = true }
 
 [target.'cfg(target_env = "gnu")'.dependencies]
-libgpiod = "1.0"
+libgpiod = { version = "1.0", optional = true }
 
 [dev-dependencies]
 assert_matches = "1.5"
