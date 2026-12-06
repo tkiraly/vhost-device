@@ -24,6 +24,7 @@
   the guest reads
 - Accept `IRQ_TYPE` with the type a line already has, which Linux
   sends for lines that are already disabled
+- Offer queues of up to 1024 entries, as QEMU on arm64 sets them
 
 ### Deprecated
 
