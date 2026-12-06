@@ -91,6 +91,7 @@ struct VirtioI2cOutHdr {
 unsafe impl ByteValued for VirtioI2cOutHdr {}
 
 /// VirtioI2cOutHdr Flags
+const VIRTIO_I2C_FLAGS_FAIL_NEXT: u32 = 1 << 0;
 const VIRTIO_I2C_FLAGS_M_RD: u32 = 1 << 1;
 
 #[derive(Copy, Clone, Default)]
@@ -132,6 +133,7 @@ impl<D: I2cDevice> VhostUserI2cBackend<D> {
         vring: &VringRwLock,
     ) -> Result<bool> {
         let mut reqs: Vec<I2cReq> = Vec::new();
+        let mut fail_next: Vec<bool> = Vec::new();
 
         if requests.is_empty() {
             return Ok(true);
@@ -210,6 +212,7 @@ impl<D: I2cDevice> VhostUserI2cBackend<D> {
                 _ => (Vec::<u8>::new(), 0),
             };
 
+            fail_next.push(out_hdr.flags.to_native() & VIRTIO_I2C_FLAGS_FAIL_NEXT != 0);
             reqs.push(I2cReq {
                 addr: out_hdr.addr.to_native() >> 1,
                 flags,
@@ -218,16 +221,29 @@ impl<D: I2cDevice> VhostUserI2cBackend<D> {
             });
         }
 
-        let in_hdr = {
-            VirtioI2cInHdr {
-                status: match self.i2c_map.transfer(&mut reqs) {
-                    Ok(()) => VIRTIO_I2C_MSG_OK,
-                    Err(_) => VIRTIO_I2C_MSG_ERR,
-                },
+        // One transfer per group: a group ends at the first request without
+        // VIRTIO_I2C_FLAGS_FAIL_NEXT. A group still open at the end is
+        // transferred as it is: Linux's driver kicks with a partial group
+        // when the queue cannot take all of a transfer's requests, and waits
+        // for them.
+        let mut statuses = vec![VIRTIO_I2C_MSG_OK; reqs.len()];
+        let mut start = 0;
+        for end in 0..reqs.len() {
+            if fail_next[end] && end + 1 < reqs.len() {
+                continue;
             }
-        };
+            let status = match self.i2c_map.transfer(&mut reqs[start..=end]) {
+                Ok(()) => VIRTIO_I2C_MSG_OK,
+                Err(_) => VIRTIO_I2C_MSG_ERR,
+            };
+            statuses[start..=end].fill(status);
+            start = end + 1;
+        }
 
         for (i, desc_chain) in requests.iter().enumerate() {
+            let in_hdr = VirtioI2cInHdr {
+                status: statuses[i],
+            };
             let descriptors: Vec<_> = desc_chain.clone().collect();
             let desc_in_hdr = descriptors[descriptors.len() - 1];
             let mut len = size_of::<VirtioI2cInHdr>() as u32;
@@ -599,6 +615,42 @@ mod tests {
             .process_requests(desc_chains.clone(), &vring)
             .unwrap();
         validate_desc_chains(desc_chains, VIRTIO_I2C_MSG_OK);
+    }
+
+    #[test]
+    fn process_requests_groups() {
+        let device_config = AdapterConfig::try_from("1:4").unwrap();
+        let i2c_map = I2cMap::<DummyDevice>::new(&device_config).unwrap();
+        let backend = VhostUserI2cBackend::new(Arc::new(i2c_map)).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = VringRwLock::new(mem, 0x1000).unwrap();
+
+        // A zero-length request, which DummyDevice fails, alone in its group;
+        // then a write-read group.
+        let mut buf: Vec<Vec<u8>> = vec![vec![], vec![0; 30], vec![0; 30]];
+        let failing = vec![prepare_desc_chain(GuestAddress(0), &mut buf[0], 0, 4)];
+        let write_read = vec![
+            prepare_desc_chain(GuestAddress(0), &mut buf[1], VIRTIO_I2C_FLAGS_FAIL_NEXT, 4),
+            prepare_desc_chain(GuestAddress(0), &mut buf[2], VIRTIO_I2C_FLAGS_M_RD, 4),
+        ];
+        backend
+            .process_requests([failing.clone(), write_read.clone()].concat(), &vring)
+            .unwrap();
+        validate_desc_chains(failing, VIRTIO_I2C_MSG_ERR);
+        validate_desc_chains(write_read, VIRTIO_I2C_MSG_OK);
+
+        // A group still open at the end is transferred.
+        let mut buf: Vec<u8> = vec![0; 30];
+        let open = vec![prepare_desc_chain(
+            GuestAddress(0),
+            &mut buf,
+            VIRTIO_I2C_FLAGS_FAIL_NEXT | VIRTIO_I2C_FLAGS_M_RD,
+            4,
+        )];
+        backend.process_requests(open.clone(), &vring).unwrap();
+        validate_desc_chains(open, VIRTIO_I2C_MSG_OK);
     }
 
     #[test]
