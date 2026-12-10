@@ -18,6 +18,8 @@
 - Return a descriptor chain that can't be served with an error, with
   the rest of its group, and serve the other groups, instead of
   stopping the queue for good
+- Refuse a buffer longer than 65535 bytes, the longest I2C message,
+  instead of allocating as much as the guest asks for
 
 ### Deprecated
 
