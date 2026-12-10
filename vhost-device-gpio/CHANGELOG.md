@@ -22,6 +22,8 @@
 
 - Refuse line names that contain NUL, which would split the names
   the guest reads
+- Refuse requests and interrupt buffers for a line number the device
+  doesn't have, which panicked the backend
 - Return a descriptor chain that can't be served with an error and
   serve the rest, instead of stopping the queue for good
 - Never write a response past the guest's buffer, refuse a buffer
