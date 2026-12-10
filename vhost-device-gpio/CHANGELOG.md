@@ -24,6 +24,9 @@
   the guest reads
 - Return a descriptor chain that can't be served with an error and
   serve the rest, instead of stopping the queue for good
+- Accept `IRQ_TYPE` with the type a line already has, which Linux
+  sends for lines that are already disabled
+- Offer queues of up to 1024 entries, as QEMU on arm64 sets them
 
 ### Deprecated
 

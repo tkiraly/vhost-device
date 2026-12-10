@@ -44,7 +44,7 @@ const VIRTIO_GPIO_STATUS_ERR: u8 = 0x1;
 /// Virtio GPIO Feature bits
 const VIRTIO_GPIO_F_IRQ: u16 = 0;
 
-const QUEUE_SIZE: usize = 256;
+const QUEUE_SIZE: usize = 1024;
 const NUM_QUEUES: usize = 2;
 
 /// Queues

@@ -629,7 +629,10 @@ impl<D: I2cDevice> I2cMap<D> {
     }
 
     pub fn transfer(&self, reqs: &mut [I2cReq]) -> Result<()> {
-        let device = reqs[0].addr;
+        let Some(first) = reqs.first() else {
+            return Err(Error::I2cTransferInvalid(0));
+        };
+        let device = first.addr;
 
         // identify the device in the device_map
         let index = match self.device_map.get(&device) {
@@ -641,6 +644,16 @@ impl<D: I2cDevice> I2cMap<D> {
 
         // get the corresponding adapter based on the device config.
         let adapter = &self.adapters[index];
+
+        // Every request carries its own address, which I2C_RDWR sends it to:
+        // each one must be listed for this adapter. An SMBus transfer goes to
+        // the first one's only, so the others must be the same.
+        for req in reqs.iter() {
+            let listed = self.device_map.get(&req.addr) == Some(&index);
+            if !listed || (adapter.is_smbus() && req.addr != device) {
+                return Err(Error::ClientAddressInvalid);
+            }
+        }
 
         // Set device's address
         adapter.set_device_addr(device as usize)?;
@@ -1008,6 +1021,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_transfer_addresses() {
+        let adapter_config = AdapterConfig::new_with(vec![
+            DeviceConfig::new_with(AdapterIdentifier::Number(1), vec![3, 0x20]),
+            DeviceConfig::new_with(AdapterIdentifier::Number(2), vec![0x50]),
+        ]);
+        let mut i2c_map: I2cMap<DummyDevice> = I2cMap::new(&adapter_config).unwrap();
+        let write_read = |second: u16| {
+            let mut write = I2cReq {
+                addr: 3,
+                flags: 0,
+                len: 2,
+                buf: vec![0; 2],
+            };
+            update_rdwr_buf(&mut write.buf);
+            vec![
+                write,
+                I2cReq {
+                    addr: second,
+                    flags: I2C_M_RD,
+                    len: 2,
+                    buf: vec![0; 2],
+                },
+            ]
+        };
+
+        i2c_map.adapters[0].smbus = false;
+
+        // Two addresses listed for the same adapter.
+        i2c_map.transfer(&mut write_read(0x20)).unwrap();
+
+        // An address listed nowhere, or for another adapter, after a listed
+        // one.
+        for second in [0x51, 0x50] {
+            assert_eq!(
+                i2c_map.transfer(&mut write_read(second)).unwrap_err(),
+                Error::ClientAddressInvalid
+            );
+        }
+
+        // An SMBus transfer goes to one address only.
+        i2c_map.adapters[0].smbus = true;
+        let mut reqs = write_read(0x20);
+        reqs[0].len = 1;
+        reqs[0].buf = vec![0x10];
+        assert_eq!(
+            i2c_map.transfer(&mut reqs).unwrap_err(),
+            Error::ClientAddressInvalid
+        );
+        reqs[1].addr = 3;
+        i2c_map.transfer(&mut reqs).unwrap();
+
+        // No requests.
+        assert_eq!(
+            i2c_map.transfer(&mut []).unwrap_err(),
+            Error::I2cTransferInvalid(0)
+        );
+    }
+
+    #[test]
     fn test_smbus_transfer_failure() {
         let adapter_config = AdapterConfig::new_with(vec![DeviceConfig::new_with(
             AdapterIdentifier::Number(1),
@@ -1155,7 +1227,7 @@ pub(crate) mod tests {
             },
             // Will cause failure
             I2cReq {
-                addr: 0,
+                addr: 0x3,
                 flags: 0,
                 len: 0,
                 buf: [0].to_vec(),
