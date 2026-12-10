@@ -22,6 +22,8 @@
 
 - Refuse line names that contain NUL, which would split the names
   the guest reads
+- Refuse a `GET_CONFIG` range past the configuration space, which
+  read past it in the backend's memory
 
 ### Deprecated
 

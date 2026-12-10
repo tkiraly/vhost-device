@@ -9,7 +9,6 @@ use std::{
     convert,
     io::{self, Result as IoResult},
     mem::size_of,
-    slice::from_raw_parts,
     sync::{Arc, RwLock},
     thread::{spawn, JoinHandle},
 };
@@ -423,19 +422,19 @@ impl<D: 'static + GpioDevice + Sync + Send> VhostUserBackendMut for VhostUserGpi
     }
 
     fn get_config(&self, offset: u32, size: u32) -> Vec<u8> {
-        // SAFETY: The layout of the structure is fixed and can be initialized by
-        // reading its content from byte array.
-        unsafe {
-            from_raw_parts(
-                self.controller
-                    .config()
-                    .as_slice()
-                    .as_ptr()
-                    .offset(offset as isize)
-                    .cast::<u8>(),
-                size as usize,
-            )
-            .to_vec()
+        // The frontend chooses the range. One past the configuration gets
+        // nothing, which vhost answers as an error.
+        let config = self.controller.config().as_slice();
+        let start = offset as usize;
+        match start
+            .checked_add(size as usize)
+            .and_then(|end| config.get(start..end))
+        {
+            Some(range) => range.to_vec(),
+            None => {
+                error!("Invalid config range: offset {offset}, size {size}");
+                Vec::new()
+            }
         }
     }
 
@@ -1180,16 +1179,18 @@ mod tests {
 
         assert_eq!(
             backend.get_config(0, size_of::<VirtioGpioConfig>() as u32),
-            // SAFETY: The layout of the structure is fixed and can be initialized by
-            // reading its content from byte array.
-            unsafe {
-                from_raw_parts(
-                    (&raw const config).cast::<u8>(),
-                    size_of::<VirtioGpioConfig>(),
-                )
-                .to_vec()
-            }
+            config.as_slice()
         );
+
+        // Part of the configuration: gpio_names_size.
+        assert_eq!(backend.get_config(4, 4), &config.as_slice()[4..]);
+        assert_eq!(backend.get_config(8, 0), Vec::<u8>::new());
+
+        // Nothing past it.
+        assert_eq!(backend.get_config(0, 64), Vec::<u8>::new());
+        assert_eq!(backend.get_config(6, 4), Vec::<u8>::new());
+        assert_eq!(backend.get_config(9, 0), Vec::<u8>::new());
+        assert_eq!(backend.get_config(u32::MAX, u32::MAX), Vec::<u8>::new());
 
         let mem = GuestMemoryAtomic::new(
             GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
