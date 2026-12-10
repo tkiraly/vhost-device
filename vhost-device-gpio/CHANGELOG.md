@@ -22,6 +22,8 @@
 
 - Refuse line names that contain NUL, which would split the names
   the guest reads
+- Accept `IRQ_TYPE` with the type a line already has, which Linux
+  sends for lines that are already disabled
 
 ### Deprecated
 
