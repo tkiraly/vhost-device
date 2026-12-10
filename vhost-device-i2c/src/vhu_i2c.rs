@@ -55,6 +55,8 @@ pub enum Error {
     UnexpectedDescriptorCount(usize),
     #[error("Invalid descriptor size, expected: {0}, found: {1}")]
     UnexpectedDescriptorSize(usize, u32),
+    #[error("Buffer of {0} bytes, longer than an I2C message can be")]
+    BufferTooLong(u32),
     #[error("Descriptor not found")]
     DescriptorNotFound,
     #[error("Descriptor read failed")]
@@ -91,6 +93,7 @@ struct VirtioI2cOutHdr {
 unsafe impl ByteValued for VirtioI2cOutHdr {}
 
 /// VirtioI2cOutHdr Flags
+const VIRTIO_I2C_FLAGS_FAIL_NEXT: u32 = 1 << 0;
 const VIRTIO_I2C_FLAGS_M_RD: u32 = 1 << 1;
 
 #[derive(Copy, Clone, Default)]
@@ -112,6 +115,28 @@ pub struct VhostUserI2cBackend<B: I2cBus> {
 
 type I2cDescriptorChain = DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap<()>>>;
 
+/// Returns a chain that could not be served: VIRTIO_I2C_MSG_ERR goes into its
+/// last descriptor if that is a writable one with room for it, and the chain
+/// goes back to the guest either way, so that the queue goes on.
+fn return_bad_chain(vring: &VringRwLock, desc_chain: &I2cDescriptorChain) {
+    let mut len = 0;
+    if let Some(last) = desc_chain.clone().last() {
+        if last.is_write_only()
+            && last.len() >= 1
+            && desc_chain
+                .memory()
+                .write_obj(VIRTIO_I2C_MSG_ERR, last.addr())
+                .is_ok()
+        {
+            len = 1;
+        }
+    }
+
+    if vring.add_used(desc_chain.head_index(), len).is_err() {
+        warn!("Couldn't return used descriptors to the ring");
+    }
+}
+
 impl<B: I2cBus> VhostUserI2cBackend<B> {
     pub fn new(bus: Arc<B>) -> Result<Self> {
         let (exit_consumer, exit_notifier) = new_event_consumer_and_notifier(EventFlag::NONBLOCK)
@@ -126,108 +151,163 @@ impl<B: I2cBus> VhostUserI2cBackend<B> {
     }
 
     /// Process the requests in the vring and dispatch replies
+    /// Reads the request of a chain, and whether it has
+    /// VIRTIO_I2C_FLAGS_FAIL_NEXT.
+    fn parse_request(desc_chain: &I2cDescriptorChain) -> Result<(I2cReq, bool)> {
+        let descriptors: Vec<_> = desc_chain.clone().collect();
+
+        if (descriptors.len() != 2) && (descriptors.len() != 3) {
+            return Err(Error::UnexpectedDescriptorCount(descriptors.len()));
+        }
+
+        let desc_out_hdr = descriptors[0];
+
+        if desc_out_hdr.is_write_only() {
+            return Err(Error::UnexpectedWriteOnlyDescriptor(0));
+        }
+
+        if desc_out_hdr.len() as usize != size_of::<VirtioI2cOutHdr>() {
+            return Err(Error::UnexpectedDescriptorSize(
+                size_of::<VirtioI2cOutHdr>(),
+                desc_out_hdr.len(),
+            ));
+        }
+
+        let out_hdr = desc_chain
+            .memory()
+            .read_obj::<VirtioI2cOutHdr>(desc_out_hdr.addr())
+            .map_err(|_| Error::DescriptorReadFailed)?;
+
+        let flags = match out_hdr.flags.to_native() & VIRTIO_I2C_FLAGS_M_RD {
+            VIRTIO_I2C_FLAGS_M_RD => I2C_M_RD,
+            _ => 0,
+        };
+
+        let desc_in_hdr = descriptors[descriptors.len() - 1];
+        if !desc_in_hdr.is_write_only() {
+            return Err(Error::UnexpectedReadableDescriptor(descriptors.len() - 1));
+        }
+
+        if desc_in_hdr.len() as usize != size_of::<u8>() {
+            return Err(Error::UnexpectedDescriptorSize(
+                size_of::<u8>(),
+                desc_in_hdr.len(),
+            ));
+        }
+
+        let (buf, len) = match descriptors.len() {
+            // Buffer is available
+            3 => {
+                let desc_buf = descriptors[1];
+
+                if desc_buf.len() == 0 {
+                    return Err(Error::UnexpectedDescriptorSize(1, 0));
+                }
+                // The guest chooses the length; a message's length is 16
+                // bits in virtio-i2c and in Linux's struct i2c_msg.
+                let len = u16::try_from(desc_buf.len())
+                    .map_err(|_| Error::BufferTooLong(desc_buf.len()))?;
+                let mut buf = vec![0; usize::from(len)];
+
+                if flags != I2C_M_RD {
+                    if desc_buf.is_write_only() {
+                        return Err(Error::UnexpectedWriteOnlyDescriptor(1));
+                    }
+
+                    desc_chain
+                        .memory()
+                        .read(&mut buf, desc_buf.addr())
+                        .map_err(|_| Error::DescriptorReadFailed)?;
+                } else if !desc_buf.is_write_only() {
+                    return Err(Error::UnexpectedReadableDescriptor(1));
+                }
+
+                (buf, len)
+            }
+
+            _ => (Vec::<u8>::new(), 0),
+        };
+
+        Ok((
+            I2cReq {
+                addr: out_hdr.addr.to_native() >> 1,
+                flags,
+                len,
+                buf,
+            },
+            out_hdr.flags.to_native() & VIRTIO_I2C_FLAGS_FAIL_NEXT != 0,
+        ))
+    }
+
+    /// Process the requests in the queue. A chain that cannot be served is
+    /// returned with an error, and so are the others of its group; the other
+    /// groups are served.
     fn process_requests(
         &self,
         requests: Vec<I2cDescriptorChain>,
         vring: &VringRwLock,
     ) -> Result<bool> {
-        let mut reqs: Vec<I2cReq> = Vec::new();
-
         if requests.is_empty() {
             return Ok(true);
         }
 
-        // Iterate over each I2C request and push it to "reqs" vector.
-        for desc_chain in requests.clone() {
-            let descriptors: Vec<_> = desc_chain.clone().collect();
-
-            if (descriptors.len() != 2) && (descriptors.len() != 3) {
-                return Err(Error::UnexpectedDescriptorCount(descriptors.len()));
-            }
-
-            let desc_out_hdr = descriptors[0];
-
-            if desc_out_hdr.is_write_only() {
-                return Err(Error::UnexpectedWriteOnlyDescriptor(0));
-            }
-
-            if desc_out_hdr.len() as usize != size_of::<VirtioI2cOutHdr>() {
-                return Err(Error::UnexpectedDescriptorSize(
-                    size_of::<VirtioI2cOutHdr>(),
-                    desc_out_hdr.len(),
-                ));
-            }
-
-            let out_hdr = desc_chain
-                .memory()
-                .read_obj::<VirtioI2cOutHdr>(desc_out_hdr.addr())
-                .map_err(|_| Error::DescriptorReadFailed)?;
-
-            let flags = match out_hdr.flags.to_native() & VIRTIO_I2C_FLAGS_M_RD {
-                VIRTIO_I2C_FLAGS_M_RD => I2C_M_RD,
-                _ => 0,
-            };
-
-            let desc_in_hdr = descriptors[descriptors.len() - 1];
-            if !desc_in_hdr.is_write_only() {
-                return Err(Error::UnexpectedReadableDescriptor(descriptors.len() - 1));
-            }
-
-            if desc_in_hdr.len() as usize != size_of::<u8>() {
-                return Err(Error::UnexpectedDescriptorSize(
-                    size_of::<u8>(),
-                    desc_in_hdr.len(),
-                ));
-            }
-
-            let (buf, len) = match descriptors.len() {
-                // Buffer is available
-                3 => {
-                    let desc_buf = descriptors[1];
-                    let len = desc_buf.len();
-
-                    if len == 0 {
-                        return Err(Error::UnexpectedDescriptorSize(1, len));
-                    }
-                    let mut buf = vec![0; len as usize];
-
-                    if flags != I2C_M_RD {
-                        if desc_buf.is_write_only() {
-                            return Err(Error::UnexpectedWriteOnlyDescriptor(1));
-                        }
-
-                        desc_chain
-                            .memory()
-                            .read(&mut buf, desc_buf.addr())
-                            .map_err(|_| Error::DescriptorReadFailed)?;
-                    } else if !desc_buf.is_write_only() {
-                        return Err(Error::UnexpectedReadableDescriptor(1));
-                    }
-
-                    (buf, len)
+        let mut reqs: Vec<Option<I2cReq>> = Vec::with_capacity(requests.len());
+        let mut fail_next: Vec<bool> = Vec::with_capacity(requests.len());
+        for desc_chain in &requests {
+            match Self::parse_request(desc_chain) {
+                Ok((req, next)) => {
+                    reqs.push(Some(req));
+                    fail_next.push(next);
                 }
-
-                _ => (Vec::<u8>::new(), 0),
-            };
-
-            reqs.push(I2cReq {
-                addr: out_hdr.addr.to_native() >> 1,
-                flags,
-                len: len as u16,
-                buf,
-            });
+                Err(e) => {
+                    warn!("Refusing a descriptor chain: {e}");
+                    reqs.push(None);
+                    fail_next.push(false);
+                }
+            }
         }
 
-        let in_hdr = {
-            VirtioI2cInHdr {
-                status: match self.bus.transfer(&mut reqs) {
-                    Ok(()) => VIRTIO_I2C_MSG_OK,
-                    Err(_) => VIRTIO_I2C_MSG_ERR,
-                },
+        // One transfer per group: a group ends at the first request without
+        // VIRTIO_I2C_FLAGS_FAIL_NEXT. A group still open at the end is
+        // transferred as it is: Linux's driver kicks with a partial group
+        // when the queue cannot take all of a transfer's requests, and waits
+        // for them.
+        // A chain that cannot be served ends its group, and fails it: the
+        // group is one transfer.
+        let mut statuses = vec![VIRTIO_I2C_MSG_ERR; reqs.len()];
+        let mut start = 0;
+        for (end, &next) in fail_next.iter().enumerate() {
+            if next && end + 1 < reqs.len() {
+                continue;
             }
-        };
+            let group = start..=end;
+            start = end + 1;
+            if reqs[group.clone()].iter().any(Option::is_none) {
+                continue;
+            }
+
+            let mut transfer: Vec<I2cReq> = reqs[group.clone()]
+                .iter_mut()
+                .filter_map(Option::take)
+                .collect();
+            let status = match self.bus.transfer(&mut transfer) {
+                Ok(()) => VIRTIO_I2C_MSG_OK,
+                Err(_) => VIRTIO_I2C_MSG_ERR,
+            };
+            statuses[group.clone()].fill(status);
+            for (slot, req) in reqs[group].iter_mut().zip(transfer) {
+                *slot = Some(req);
+            }
+        }
 
         for (i, desc_chain) in requests.iter().enumerate() {
+            let Some(req) = &reqs[i] else {
+                return_bad_chain(vring, desc_chain);
+                continue;
+            };
+            let in_hdr = VirtioI2cInHdr {
+                status: statuses[i],
+            };
             let descriptors: Vec<_> = desc_chain.clone().collect();
             let desc_in_hdr = descriptors[descriptors.len() - 1];
             let mut len = size_of::<VirtioI2cInHdr>() as u32;
@@ -239,24 +319,34 @@ impl<B: I2cBus> VhostUserI2cBackend<B> {
                 // length come from the descriptor, not from what the bus left
                 // in the request.
                 if desc_buf.is_write_only() {
-                    let buf = &reqs[i].buf;
+                    let buf = &req.buf;
                     let len = buf.len().min(desc_buf.len() as usize);
-                    desc_chain
+                    if desc_chain
                         .memory()
                         .write(&buf[..len], desc_buf.addr())
-                        .map_err(|_| Error::DescriptorWriteFailed)?;
+                        .is_err()
+                    {
+                        warn!("{}", Error::DescriptorWriteFailed);
+                    }
                 }
 
-                if in_hdr.status == VIRTIO_I2C_MSG_OK {
+                // Only a read writes into the buffer. Its direction comes
+                // from the descriptor too.
+                if in_hdr.status == VIRTIO_I2C_MSG_OK && desc_buf.is_write_only() {
                     len += desc_buf.len();
                 }
             }
 
-            // Write the transfer status
-            desc_chain
+            // Write the transfer status. Without it the guest learns
+            // nothing, and the chain goes back with nothing written.
+            if desc_chain
                 .memory()
                 .write_obj::<VirtioI2cInHdr>(in_hdr, desc_in_hdr.addr())
-                .map_err(|_| Error::DescriptorWriteFailed)?;
+                .is_err()
+            {
+                warn!("{}", Error::DescriptorWriteFailed);
+                len = 0;
+            }
 
             if vring.add_used(desc_chain.head_index(), len).is_err() {
                 warn!("Couldn't return used descriptors to the ring");
@@ -268,12 +358,18 @@ impl<B: I2cBus> VhostUserI2cBackend<B> {
 
     /// Process the requests in the vring and dispatch replies
     fn process_queue(&self, vring: &VringRwLock) -> Result<()> {
-        let requests: Vec<_> = vring
+        let requests: Vec<_> = match vring
             .get_mut()
             .get_queue_mut()
             .iter(self.mem.as_ref().unwrap().clone())
-            .map_err(|_| Error::DescriptorNotFound)?
-            .collect();
+        {
+            Ok(iter) => iter.collect(),
+            // The guest's available ring is broken: wait for the next kick.
+            Err(e) => {
+                warn!("{}: {e}", Error::DescriptorNotFound);
+                return Ok(());
+            }
+        };
 
         if self.process_requests(requests, vring)? {
             // Send notification once all the requests are processed
@@ -474,6 +570,8 @@ mod tests {
 
     // Validate descriptor chains after processing them, checks pass/failure of
     // operation and the value of the buffers updated by the `DummyDevice`.
+    type Backend = VhostUserI2cBackend<I2cMap<DummyDevice>>;
+
     fn validate_desc_chains(desc_chains: Vec<I2cDescriptorChain>, status: u8) {
         for desc_chain in desc_chains {
             let descriptors: Vec<_> = desc_chain.clone().collect();
@@ -657,6 +755,193 @@ mod tests {
     }
 
     #[test]
+    fn process_requests_groups() {
+        let device_config = AdapterConfig::try_from("1:4").unwrap();
+        let i2c_map = I2cMap::<DummyDevice>::new(&device_config).unwrap();
+        let backend = VhostUserI2cBackend::new(Arc::new(i2c_map)).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = VringRwLock::new(mem, 0x1000).unwrap();
+
+        // A zero-length request, which DummyDevice fails, alone in its group;
+        // then a write-read group.
+        let mut buf: Vec<Vec<u8>> = vec![vec![], vec![0; 30], vec![0; 30]];
+        let failing = vec![prepare_desc_chain(GuestAddress(0), &mut buf[0], 0, 4)];
+        let write_read = vec![
+            prepare_desc_chain(GuestAddress(0), &mut buf[1], VIRTIO_I2C_FLAGS_FAIL_NEXT, 4),
+            prepare_desc_chain(GuestAddress(0), &mut buf[2], VIRTIO_I2C_FLAGS_M_RD, 4),
+        ];
+        backend
+            .process_requests([failing.clone(), write_read.clone()].concat(), &vring)
+            .unwrap();
+        validate_desc_chains(failing, VIRTIO_I2C_MSG_ERR);
+        validate_desc_chains(write_read, VIRTIO_I2C_MSG_OK);
+
+        // A group still open at the end is transferred.
+        let mut buf: Vec<u8> = vec![0; 30];
+        let open = vec![prepare_desc_chain(
+            GuestAddress(0),
+            &mut buf,
+            VIRTIO_I2C_FLAGS_FAIL_NEXT | VIRTIO_I2C_FLAGS_M_RD,
+            4,
+        )];
+        backend.process_requests(open.clone(), &vring).unwrap();
+        validate_desc_chains(open, VIRTIO_I2C_MSG_OK);
+    }
+
+    #[test]
+    fn process_requests_used_len() {
+        let device_config = AdapterConfig::try_from("1:4").unwrap();
+        let i2c_map = I2cMap::<DummyDevice>::new(&device_config).unwrap();
+        let backend = VhostUserI2cBackend::new(Arc::new(i2c_map)).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let used = GuestAddress(0x300);
+        let vring = VringRwLock::new(mem.clone(), 16).unwrap();
+        vring.set_queue_size(16);
+        vring.set_queue_info(0x100, 0x200, used.0).unwrap();
+        vring.set_queue_ready(true);
+
+        let mut write_buf: Vec<u8> = vec![0; 30];
+        let mut read_buf: Vec<u8> = vec![0; 30];
+        let desc_chains = vec![
+            prepare_desc_chain(GuestAddress(0), &mut write_buf, 0, 4),
+            prepare_desc_chain(GuestAddress(0), &mut read_buf, VIRTIO_I2C_FLAGS_M_RD, 4),
+        ];
+        backend.process_requests(desc_chains, &vring).unwrap();
+
+        // The used ring's elements follow its flags and index: id, then len.
+        let used_len = |i: u64| {
+            mem.memory()
+                .read_obj::<u32>(used.unchecked_add(4 + 8 * i + 4))
+                .unwrap()
+        };
+        // The write: only the status byte.
+        assert_eq!(used_len(0), 1);
+        // The read: the buffer and the status byte.
+        assert_eq!(used_len(1), 31);
+    }
+
+    #[test]
+    fn process_requests_bad_chain() {
+        let device_config = AdapterConfig::try_from("1:4").unwrap();
+        let i2c_map = I2cMap::<DummyDevice>::new(&device_config).unwrap();
+        let backend = VhostUserI2cBackend::new(Arc::new(i2c_map)).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let used = GuestAddress(0x300);
+        let vring = VringRwLock::new(mem.clone(), 16).unwrap();
+        vring.set_queue_size(16);
+        vring.set_queue_info(0x100, 0x200, used.0).unwrap();
+        vring.set_queue_ready(true);
+        let used_lens = || {
+            let mem = mem.memory();
+            let idx: u16 = mem.read_obj(used.unchecked_add(2)).unwrap();
+            (0..u64::from(idx))
+                .map(|i| {
+                    mem.read_obj::<u32>(used.unchecked_add(4 + 8 * i + 4))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // A valid write; a write whose group goes on into a chain of four
+        // descriptors; a valid read.
+        let mut buf: Vec<Vec<u8>> = vec![vec![0; 30]; 3];
+        let first = prepare_desc_chain(GuestAddress(0), &mut buf[0], 0, 4);
+        let grouped =
+            prepare_desc_chain(GuestAddress(0), &mut buf[1], VIRTIO_I2C_FLAGS_FAIL_NEXT, 4);
+        let four = prepare_desc_chain_dummy(
+            None,
+            vec![0, 0, VRING_DESC_F_WRITE as u16, VRING_DESC_F_WRITE as u16],
+            vec![size_of::<VirtioI2cOutHdr>() as u32, 1, 1, 1],
+        );
+        let last = prepare_desc_chain(GuestAddress(0), &mut buf[2], VIRTIO_I2C_FLAGS_M_RD, 4);
+        backend
+            .process_requests(
+                vec![first.clone(), grouped.clone(), four.clone(), last.clone()],
+                &vring,
+            )
+            .unwrap();
+
+        // Every chain is returned. The bad one, which has a writable last
+        // descriptor, and the rest of its group fail; the others are served.
+        assert_eq!(used_lens(), vec![1, 1, 1, 31]);
+        validate_desc_chains(vec![first, last], VIRTIO_I2C_MSG_OK);
+        validate_desc_chains(vec![grouped], VIRTIO_I2C_MSG_ERR);
+        let descriptors: Vec<_> = four.clone().collect();
+        assert_eq!(
+            four.memory().read_obj::<u8>(descriptors[3].addr()).unwrap(),
+            VIRTIO_I2C_MSG_ERR
+        );
+
+        // A bad chain without a writable last descriptor is returned with
+        // nothing written.
+        let readable = prepare_desc_chain_dummy(
+            None,
+            vec![0, 0, 0],
+            vec![size_of::<VirtioI2cOutHdr>() as u32, 1, 1],
+        );
+        backend.process_requests(vec![readable], &vring).unwrap();
+        assert_eq!(used_lens().last(), Some(&0));
+    }
+
+    #[test]
+    fn process_requests_buffer_too_long() {
+        let device_config = AdapterConfig::try_from("1:4").unwrap();
+        let i2c_map = I2cMap::<DummyDevice>::new(&device_config).unwrap();
+        let backend = VhostUserI2cBackend::new(Arc::new(i2c_map)).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = VringRwLock::new(mem, 0x1000).unwrap();
+
+        for (len, refused) in [
+            (u32::from(u16::MAX), false),
+            (u32::from(u16::MAX) + 1, true),
+            (0x1000_0000, true),
+            (0xffff_0000, true),
+        ] {
+            // A read buffer at an address no memory backs, which only the
+            // write-back after the transfer would notice.
+            let addr: Vec<u64> = vec![0x800, 0x10_0000, 0x900];
+            let flags: Vec<u16> = vec![0, VRING_DESC_F_WRITE as u16, VRING_DESC_F_WRITE as u16];
+            let lens: Vec<u32> = vec![size_of::<VirtioI2cOutHdr>() as u32, len, 1];
+            let desc_chain = prepare_desc_chain_dummy(Some(addr), flags, lens);
+            let out_hdr = VirtioI2cOutHdr {
+                addr: From::from(1 << 1),
+                padding: From::from(0x0),
+                flags: From::from(VIRTIO_I2C_FLAGS_M_RD),
+            };
+            desc_chain
+                .memory()
+                .write_obj(out_hdr, GuestAddress(0x800))
+                .unwrap();
+
+            match Backend::parse_request(&desc_chain) {
+                Ok((req, _)) => {
+                    assert!(!refused);
+                    assert_eq!(u32::from(req.len), len);
+                    assert_eq!(req.buf.len() as u32, len);
+                }
+                Err(e) => {
+                    assert_eq!(e, Error::BufferTooLong(len));
+                    assert!(refused);
+                }
+            }
+
+            backend
+                .process_requests(vec![desc_chain.clone()], &vring)
+                .unwrap();
+            let status: u8 = desc_chain.memory().read_obj(GuestAddress(0x900)).unwrap();
+            assert_eq!(status, VIRTIO_I2C_MSG_ERR);
+        }
+    }
+
+    #[test]
     fn process_requests_failure() {
         let device_config = AdapterConfig::try_from("1:4,2:32:21,5:10:23").unwrap();
         let i2c_map = I2cMap::<DummyDevice>::new(&device_config).unwrap();
@@ -671,10 +956,8 @@ mod tests {
         let len: Vec<u32> = vec![0];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::UnexpectedDescriptorCount(1)
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::UnexpectedDescriptorCount(1))
         );
 
         // Four descriptors
@@ -682,10 +965,8 @@ mod tests {
         let len: Vec<u32> = vec![0, 0, 0, 0];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::UnexpectedDescriptorCount(4)
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::UnexpectedDescriptorCount(4))
         );
 
         // Write only out hdr
@@ -697,10 +978,8 @@ mod tests {
         ];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::UnexpectedWriteOnlyDescriptor(0)
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::UnexpectedWriteOnlyDescriptor(0))
         );
 
         // Invalid out hdr length
@@ -708,10 +987,11 @@ mod tests {
         let len: Vec<u32> = vec![100, 1, size_of::<u8>() as u32];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::UnexpectedDescriptorSize(size_of::<VirtioI2cOutHdr>(), 100)
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::UnexpectedDescriptorSize(
+                size_of::<VirtioI2cOutHdr>(),
+                100
+            ))
         );
 
         // Invalid out hdr address
@@ -724,10 +1004,8 @@ mod tests {
         ];
         let desc_chain = prepare_desc_chain_dummy(Some(addr), flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::DescriptorReadFailed
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::DescriptorReadFailed)
         );
 
         // Read only in hdr
@@ -739,10 +1017,8 @@ mod tests {
         ];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::UnexpectedReadableDescriptor(2)
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::UnexpectedReadableDescriptor(2))
         );
 
         // Invalid in hdr length
@@ -750,10 +1026,8 @@ mod tests {
         let len: Vec<u32> = vec![size_of::<VirtioI2cOutHdr>() as u32, 1, 100];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::UnexpectedDescriptorSize(size_of::<u8>(), 100)
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::UnexpectedDescriptorSize(size_of::<u8>(), 100))
         );
 
         // Invalid in hdr address
@@ -765,12 +1039,7 @@ mod tests {
             size_of::<u8>() as u32,
         ];
         let desc_chain = prepare_desc_chain_dummy(Some(addr), flags, len);
-        assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::DescriptorWriteFailed
-        );
+        backend.process_requests(vec![desc_chain], &vring).unwrap();
 
         // Invalid buf length
         let flags: Vec<u16> = vec![0, 0, VRING_DESC_F_WRITE as u16];
@@ -781,10 +1050,8 @@ mod tests {
         ];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::UnexpectedDescriptorSize(1, 0)
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::UnexpectedDescriptorSize(1, 0))
         );
 
         // Invalid buf address
@@ -797,10 +1064,8 @@ mod tests {
         ];
         let desc_chain = prepare_desc_chain_dummy(Some(addr), flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::DescriptorReadFailed
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::DescriptorReadFailed)
         );
 
         // Write only buf for write operation
@@ -812,10 +1077,8 @@ mod tests {
         ];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::UnexpectedWriteOnlyDescriptor(1)
+            Backend::parse_request(&desc_chain).err(),
+            Some(Error::UnexpectedWriteOnlyDescriptor(1))
         );
 
         // Missing buffer for I2C rdwr transfer
