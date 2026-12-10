@@ -20,6 +20,9 @@
   stopping the queue for good
 - Refuse a buffer longer than 65535 bytes, the longest I2C message,
   instead of allocating as much as the guest asks for
+- Check every request's address against the device list, not only the
+  first one's: a guest could reach any address on a host adapter by
+  putting a listed one first
 
 ### Deprecated
 
