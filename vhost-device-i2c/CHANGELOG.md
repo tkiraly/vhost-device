@@ -15,6 +15,9 @@
 - Transfer each group of requests that `VIRTIO_I2C_FLAGS_FAIL_NEXT`
   marks on its own, not all the requests of one notification together
 - Count only the status byte in the used length of a write request
+- Return a descriptor chain that can't be served with an error, with
+  the rest of its group, and serve the other groups, instead of
+  stopping the queue for good
 
 ### Deprecated
 
