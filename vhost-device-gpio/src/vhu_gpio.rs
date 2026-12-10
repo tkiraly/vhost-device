@@ -236,6 +236,11 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
             return Err(Error::UnexpectedReadableDescriptor(1));
         }
 
+        // Room for the status at least.
+        if desc_response.len() == 0 {
+            return Err(Error::UnexpectedDescriptorSize(1, 0));
+        }
+
         Ok((request, desc_response))
     }
 
@@ -265,11 +270,11 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
                 request.value.to_native(),
             ) {
                 Ok(mut data) => {
-                    if data.len() != (desc_response.len() - 1) as usize {
+                    if data.len() + 1 != desc_response.len() as usize {
                         error!(
                             "Invalid response size, expected {}, received {}",
-                            desc_response.len(),
-                            data.len()
+                            data.len() + 1,
+                            desc_response.len()
                         );
                         vec![VIRTIO_GPIO_STATUS_ERR, 0]
                     } else {
@@ -285,11 +290,14 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
                 }
             };
 
+            // An error response is two bytes, whatever the buffer the guest
+            // gave: never write past it.
+            let response = &response[..response.len().min(desc_response.len() as usize)];
             let len = match desc_chain
                 .memory()
-                .write_slice(response.as_slice(), desc_response.addr())
+                .write_slice(response, desc_response.addr())
             {
-                Ok(()) => desc_response.len(),
+                Ok(()) => response.len() as u32,
                 Err(_) => {
                     warn!("{}", Error::DescriptorWriteFailed);
                     0
@@ -1038,6 +1046,62 @@ mod tests {
                 .unwrap(),
             VIRTIO_GPIO_STATUS_ERR
         );
+    }
+
+    #[test]
+    fn test_gpio_process_requests_response_len() {
+        const NGPIO: u16 = 8;
+        let device = MockGpioDevice::new(NGPIO);
+        let controller = GpioController::new(device).unwrap();
+        let backend = VhostUserGpioBackend::new(controller).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = used_ring_vring(&mem);
+
+        // A failing request (an unknown type) with room for the status only:
+        // the byte after the buffer is left alone.
+        let desc_chain = prepare_request_desc_chain(GuestAddress(0), 100, 1, 0, 0);
+        let response = desc_chain.clone().nth(1).unwrap();
+        let after = response.addr().unchecked_add(1);
+        desc_chain.memory().write_obj(0xaau8, after).unwrap();
+        backend
+            .process_requests(vec![desc_chain.clone()], &vring)
+            .unwrap();
+        validate_desc_chains(vec![desc_chain.clone()], VIRTIO_GPIO_STATUS_ERR, None);
+        assert_eq!(desc_chain.memory().read_obj::<u8>(after).unwrap(), 0xaa);
+        assert_eq!(used_elements(&mem).last().unwrap().1, 1);
+
+        // A response buffer of no bytes is refused without a write.
+        let request = VirtioGpioRequest {
+            rtype: From::from(VIRTIO_GPIO_MSG_GET_DIRECTION),
+            gpio: From::from(1),
+            value: From::from(0),
+        };
+        let desc_chain = prepare_desc_chain(GuestAddress(0), request, 0);
+        assert_eq!(
+            VhostUserGpioBackend::<MockGpioDevice>::parse_request(&desc_chain).unwrap_err(),
+            Error::UnexpectedDescriptorSize(1, 0)
+        );
+        backend.process_requests(vec![desc_chain], &vring).unwrap();
+        assert_eq!(used_elements(&mem).last().unwrap().1, 0);
+
+        // A failing request with a long buffer gets the two bytes written.
+        let desc_chain = prepare_request_desc_chain(GuestAddress(0), 100, 1, 0, 9);
+        backend
+            .process_requests(vec![desc_chain.clone()], &vring)
+            .unwrap();
+        validate_desc_chains(vec![desc_chain], VIRTIO_GPIO_STATUS_ERR, None);
+        assert_eq!(used_elements(&mem).last().unwrap().1, 2);
+
+        // So does one whose buffer doesn't fit the answer.
+        let desc_chain =
+            prepare_request_desc_chain(GuestAddress(0), VIRTIO_GPIO_MSG_GET_DIRECTION, 1, 0, 3);
+        backend
+            .process_requests(vec![desc_chain.clone()], &vring)
+            .unwrap();
+        validate_desc_chains(vec![desc_chain], VIRTIO_GPIO_STATUS_ERR, None);
+        assert_eq!(used_elements(&mem).last().unwrap().1, 2);
     }
 
     #[test]

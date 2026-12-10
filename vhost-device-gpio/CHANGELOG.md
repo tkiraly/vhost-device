@@ -24,6 +24,9 @@
   the guest reads
 - Return a descriptor chain that can't be served with an error and
   serve the rest, instead of stopping the queue for good
+- Never write a response past the guest's buffer, refuse a buffer
+  without room for the status, and count only the bytes written in
+  the used length
 
 ### Deprecated
 
