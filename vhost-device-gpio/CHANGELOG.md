@@ -24,6 +24,16 @@
   the guest reads
 - Refuse a `GET_CONFIG` range past the configuration space, which
   read past it in the backend's memory
+- Refuse requests and interrupt buffers for a line number the device
+  doesn't have, which panicked the backend
+- Return a descriptor chain that can't be served with an error and
+  serve the rest, instead of stopping the queue for good
+- Never write a response past the guest's buffer, refuse a buffer
+  without room for the status, and count only the bytes written in
+  the used length
+- Accept `IRQ_TYPE` with the type a line already has, which Linux
+  sends for lines that are already disabled
+- Offer queues of up to 1024 entries, as QEMU on arm64 sets them
 
 ### Deprecated
 
