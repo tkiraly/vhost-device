@@ -12,6 +12,10 @@
 
 ### Fixed
 
+- Check every request's address against the device list, not only the
+  first one's: a guest could reach any address on a host adapter by
+  putting a listed one first
+
 ### Deprecated
 
 ## v0.1.0
