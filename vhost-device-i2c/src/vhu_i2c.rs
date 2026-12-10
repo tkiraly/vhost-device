@@ -55,6 +55,8 @@ pub enum Error {
     UnexpectedDescriptorCount(usize),
     #[error("Invalid descriptor size, expected: {0}, found: {1}")]
     UnexpectedDescriptorSize(usize, u32),
+    #[error("Buffer of {0} bytes, longer than an I2C message can be")]
+    BufferTooLong(u32),
     #[error("Descriptor not found")]
     DescriptorNotFound,
     #[error("Descriptor read failed")]
@@ -197,12 +199,15 @@ impl<B: I2cBus> VhostUserI2cBackend<B> {
             // Buffer is available
             3 => {
                 let desc_buf = descriptors[1];
-                let len = desc_buf.len();
 
-                if len == 0 {
-                    return Err(Error::UnexpectedDescriptorSize(1, len));
+                if desc_buf.len() == 0 {
+                    return Err(Error::UnexpectedDescriptorSize(1, 0));
                 }
-                let mut buf = vec![0; len as usize];
+                // The guest chooses the length; a message's length is 16
+                // bits in virtio-i2c and in Linux's struct i2c_msg.
+                let len = u16::try_from(desc_buf.len())
+                    .map_err(|_| Error::BufferTooLong(desc_buf.len()))?;
+                let mut buf = vec![0; usize::from(len)];
 
                 if flags != I2C_M_RD {
                     if desc_buf.is_write_only() {
@@ -227,7 +232,7 @@ impl<B: I2cBus> VhostUserI2cBackend<B> {
             I2cReq {
                 addr: out_hdr.addr.to_native() >> 1,
                 flags,
-                len: len as u16,
+                len,
                 buf,
             },
             out_hdr.flags.to_native() & VIRTIO_I2C_FLAGS_FAIL_NEXT != 0,
@@ -882,6 +887,58 @@ mod tests {
         );
         backend.process_requests(vec![readable], &vring).unwrap();
         assert_eq!(used_lens().last(), Some(&0));
+    }
+
+    #[test]
+    fn process_requests_buffer_too_long() {
+        let device_config = AdapterConfig::try_from("1:4").unwrap();
+        let i2c_map = I2cMap::<DummyDevice>::new(&device_config).unwrap();
+        let backend = VhostUserI2cBackend::new(Arc::new(i2c_map)).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = VringRwLock::new(mem, 0x1000).unwrap();
+
+        for (len, refused) in [
+            (u32::from(u16::MAX), false),
+            (u32::from(u16::MAX) + 1, true),
+            (0x1000_0000, true),
+            (0xffff_0000, true),
+        ] {
+            // A read buffer at an address no memory backs, which only the
+            // write-back after the transfer would notice.
+            let addr: Vec<u64> = vec![0x800, 0x10_0000, 0x900];
+            let flags: Vec<u16> = vec![0, VRING_DESC_F_WRITE as u16, VRING_DESC_F_WRITE as u16];
+            let lens: Vec<u32> = vec![size_of::<VirtioI2cOutHdr>() as u32, len, 1];
+            let desc_chain = prepare_desc_chain_dummy(Some(addr), flags, lens);
+            let out_hdr = VirtioI2cOutHdr {
+                addr: From::from(1 << 1),
+                padding: From::from(0x0),
+                flags: From::from(VIRTIO_I2C_FLAGS_M_RD),
+            };
+            desc_chain
+                .memory()
+                .write_obj(out_hdr, GuestAddress(0x800))
+                .unwrap();
+
+            match Backend::parse_request(&desc_chain) {
+                Ok((req, _)) => {
+                    assert!(!refused);
+                    assert_eq!(u32::from(req.len), len);
+                    assert_eq!(req.buf.len() as u32, len);
+                }
+                Err(e) => {
+                    assert_eq!(e, Error::BufferTooLong(len));
+                    assert!(refused);
+                }
+            }
+
+            backend
+                .process_requests(vec![desc_chain.clone()], &vring)
+                .unwrap();
+            let status: u8 = desc_chain.memory().read_obj(GuestAddress(0x900)).unwrap();
+            assert_eq!(status, VIRTIO_I2C_MSG_ERR);
+        }
     }
 
     #[test]
