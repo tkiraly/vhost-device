@@ -263,7 +263,9 @@ impl<B: I2cBus> VhostUserI2cBackend<B> {
                         .map_err(|_| Error::DescriptorWriteFailed)?;
                 }
 
-                if in_hdr.status == VIRTIO_I2C_MSG_OK {
+                // Only a read writes into the buffer. Its direction comes
+                // from the descriptor too.
+                if in_hdr.status == VIRTIO_I2C_MSG_OK && desc_buf.is_write_only() {
                     len += desc_buf.len();
                 }
             }
@@ -706,6 +708,40 @@ mod tests {
         )];
         backend.process_requests(open.clone(), &vring).unwrap();
         validate_desc_chains(open, VIRTIO_I2C_MSG_OK);
+    }
+
+    #[test]
+    fn process_requests_used_len() {
+        let device_config = AdapterConfig::try_from("1:4").unwrap();
+        let i2c_map = I2cMap::<DummyDevice>::new(&device_config).unwrap();
+        let backend = VhostUserI2cBackend::new(Arc::new(i2c_map)).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let used = GuestAddress(0x300);
+        let vring = VringRwLock::new(mem.clone(), 16).unwrap();
+        vring.set_queue_size(16);
+        vring.set_queue_info(0x100, 0x200, used.0).unwrap();
+        vring.set_queue_ready(true);
+
+        let mut write_buf: Vec<u8> = vec![0; 30];
+        let mut read_buf: Vec<u8> = vec![0; 30];
+        let desc_chains = vec![
+            prepare_desc_chain(GuestAddress(0), &mut write_buf, 0, 4),
+            prepare_desc_chain(GuestAddress(0), &mut read_buf, VIRTIO_I2C_FLAGS_M_RD, 4),
+        ];
+        backend.process_requests(desc_chains, &vring).unwrap();
+
+        // The used ring's elements follow its flags and index: id, then len.
+        let used_len = |i: u64| {
+            mem.memory()
+                .read_obj::<u32>(used.unchecked_add(4 + 8 * i + 4))
+                .unwrap()
+        };
+        // The write: only the status byte.
+        assert_eq!(used_len(0), 1);
+        // The read: the buffer and the status byte.
+        assert_eq!(used_len(1), 31);
     }
 
     #[test]
