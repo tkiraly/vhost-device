@@ -32,6 +32,8 @@ pub enum Error {
     GpioValueInvalid(u32),
     #[error("Invalid gpio message type: {0}")]
     GpioMessageInvalid(u16),
+    #[error("Invalid gpio line: {0}")]
+    GpioInvalid(u16),
     #[cfg(all(feature = "phys", target_env = "gnu"))]
     #[error("Gpiod operation failed {0:?}")]
     GpiodFailed(LibGpiodError),
@@ -68,8 +70,7 @@ unsafe impl ByteValued for VirtioGpioConfig {}
 
 /// Trait that represents an GPIO Device.
 ///
-/// The line numbers come from the guest and are not checked: an
-/// implementation must check them.
+/// The backend calls it only with line numbers below `num_gpios()`.
 pub trait GpioDevice: Send + Sync + 'static {
     /// The number of lines, asked once.
     fn num_gpios(&self) -> Result<u16>;
@@ -545,6 +546,16 @@ impl<D: GpioDevice> GpioController<D> {
     pub(crate) fn operation(&self, rtype: u16, gpio: u16, value: u32) -> Result<Vec<u8>> {
         Ok(match rtype {
             VIRTIO_GPIO_MSG_GET_LINE_NAMES => self.gpio_names.as_bytes().to_vec(),
+            // The line number comes from the guest.
+            VIRTIO_GPIO_MSG_GET_DIRECTION
+            | VIRTIO_GPIO_MSG_SET_DIRECTION
+            | VIRTIO_GPIO_MSG_GET_VALUE
+            | VIRTIO_GPIO_MSG_SET_VALUE
+            | VIRTIO_GPIO_MSG_IRQ_TYPE
+                if gpio >= self.num_gpios() =>
+            {
+                return Err(Error::GpioInvalid(gpio))
+            }
             VIRTIO_GPIO_MSG_GET_DIRECTION => vec![self.direction(gpio)?],
             VIRTIO_GPIO_MSG_SET_DIRECTION => {
                 self.set_direction(gpio, value)?;
@@ -943,5 +954,32 @@ pub(crate) mod tests {
                 Error::GpioMessageInvalid(100)
             );
         }
+    }
+
+    #[test]
+    fn test_gpio_operation_line_out_of_range() {
+        const NGPIO: u16 = 1;
+        let device = MockGpioDevice::new(NGPIO);
+        let controller = GpioController::new(device).unwrap();
+
+        for rtype in [
+            VIRTIO_GPIO_MSG_GET_DIRECTION,
+            VIRTIO_GPIO_MSG_SET_DIRECTION,
+            VIRTIO_GPIO_MSG_GET_VALUE,
+            VIRTIO_GPIO_MSG_SET_VALUE,
+            VIRTIO_GPIO_MSG_IRQ_TYPE,
+        ] {
+            for gpio in [NGPIO, 7, u16::MAX] {
+                assert_eq!(
+                    controller.operation(rtype, gpio, 0).unwrap_err(),
+                    Error::GpioInvalid(gpio)
+                );
+            }
+        }
+
+        // The line names don't name a line.
+        assert!(controller
+            .operation(VIRTIO_GPIO_MSG_GET_LINE_NAMES, 7, 0)
+            .is_ok());
     }
 }

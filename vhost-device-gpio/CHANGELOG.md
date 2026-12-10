@@ -22,6 +22,8 @@
 
 - Refuse line names that contain NUL, which would split the names
   the guest reads
+- Refuse requests and interrupt buffers for a line number the device
+  doesn't have, which panicked the backend
 
 ### Deprecated
 

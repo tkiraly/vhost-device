@@ -292,6 +292,13 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
         gpio: u16,
         addr: GuestAddress,
     ) {
+        // The line number comes from the guest.
+        if gpio >= self.controller.num_gpios() {
+            error!("Invalid gpio line {gpio} in an event request");
+            send_event_response(vring, desc_chain, addr, VIRTIO_GPIO_IRQ_STATUS_INVALID);
+            return;
+        }
+
         // Take lock here to avoid race with thread.
         let handle = &mut self.handles.write().unwrap()[gpio as usize];
         let controller = self.controller.clone();
@@ -901,6 +908,51 @@ mod tests {
         }
         assert_eq!(device.waits_started.load(Ordering::SeqCst), 1);
         assert_eq!(device.waits_finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_gpio_process_events_line_out_of_range() {
+        const NGPIO: u16 = 1;
+        let device = MockGpioDevice::new(NGPIO);
+        let controller = GpioController::new(device).unwrap();
+        let mut backend = VhostUserGpioBackend::new(controller).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = VringRwLock::new(mem, 0x1000).unwrap();
+
+        for gpio in [NGPIO, 9, u16::MAX] {
+            // A request for the line is refused.
+            let desc_chains = vec![prepare_request_desc_chain(
+                GuestAddress(0),
+                VIRTIO_GPIO_MSG_IRQ_TYPE,
+                gpio,
+                VIRTIO_GPIO_IRQ_TYPE_EDGE_BOTH as u32,
+                1,
+            )];
+            backend
+                .process_requests(desc_chains.clone(), &vring)
+                .unwrap();
+            validate_desc_chains(desc_chains, VIRTIO_GPIO_STATUS_ERR, None);
+
+            // So is a buffer waiting for its interrupt.
+            let desc_chains = vec![prepare_event_desc_chain(GuestAddress(0), gpio)];
+            backend.process_events(desc_chains.clone(), &vring).unwrap();
+            validate_desc_chains(desc_chains, VIRTIO_GPIO_IRQ_STATUS_INVALID, None);
+        }
+
+        // The backend still serves the line it has.
+        let desc_chains = vec![prepare_request_desc_chain(
+            GuestAddress(0),
+            VIRTIO_GPIO_MSG_GET_DIRECTION,
+            0,
+            0,
+            1,
+        )];
+        backend
+            .process_requests(desc_chains.clone(), &vring)
+            .unwrap();
+        validate_desc_chains(desc_chains, VIRTIO_GPIO_STATUS_OK, None);
     }
 
     #[test]
