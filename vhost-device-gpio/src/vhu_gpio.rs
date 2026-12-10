@@ -14,7 +14,7 @@ use std::{
     thread::{spawn, JoinHandle},
 };
 
-use log::error;
+use log::{error, warn};
 use thiserror::Error as ThisError;
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
 use vhost_user_backend::{VhostUserBackendMut, VringRwLock, VringT};
@@ -22,7 +22,7 @@ use virtio_bindings::bindings::{
     virtio_config::{VIRTIO_F_NOTIFY_ON_EMPTY, VIRTIO_F_VERSION_1},
     virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC},
 };
-use virtio_queue::{DescriptorChain, QueueOwnedT};
+use virtio_queue::{desc::split::Descriptor, DescriptorChain, QueueOwnedT};
 use vm_memory::{
     ByteValued, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard,
     GuestMemoryMmap, Le16, Le32,
@@ -44,7 +44,7 @@ const VIRTIO_GPIO_STATUS_ERR: u8 = 0x1;
 /// Virtio GPIO Feature bits
 const VIRTIO_GPIO_F_IRQ: u16 = 0;
 
-const QUEUE_SIZE: usize = 256;
+const QUEUE_SIZE: usize = 1024;
 const NUM_QUEUES: usize = 2;
 
 /// Queues
@@ -90,7 +90,7 @@ impl convert::From<Error> for io::Error {
 ///
 /// The response message is a stream of bytes, where first byte represents the
 /// status, and rest is message specific data.
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Debug, Default)]
 #[repr(C)]
 struct VirtioGpioRequest {
     rtype: Le16,
@@ -102,7 +102,7 @@ struct VirtioGpioRequest {
 unsafe impl ByteValued for VirtioGpioRequest {}
 
 /// Virtio GPIO IRQ Request / Response
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Debug, Default)]
 struct VirtioGpioIrqRequest {
     gpio: Le16,
 }
@@ -156,6 +156,27 @@ fn send_event_response(
     }
 }
 
+/// Returns a chain that could not be served: `status` goes into its last
+/// descriptor if that is a writable one with room for it, and the chain goes
+/// back to the guest either way, so that the queue goes on.
+fn return_bad_chain(vring: &VringRwLock, desc_chain: &GpioDescriptorChain, err: Error, status: u8) {
+    warn!("Refusing a descriptor chain: {err}");
+
+    let mut len = 0;
+    if let Some(last) = desc_chain.clone().last() {
+        if last.is_write_only()
+            && last.len() >= 1
+            && desc_chain.memory().write_obj(status, last.addr()).is_ok()
+        {
+            len = 1;
+        }
+    }
+
+    if vring.add_used(desc_chain.head_index(), len).is_err() {
+        error!("Couldn't return used descriptors to the ring");
+    }
+}
+
 pub struct VhostUserGpioBackend<D: GpioDevice> {
     controller: Arc<GpioController<D>>,
     handles: Arc<RwLock<Vec<Option<JoinHandle<()>>>>>,
@@ -185,7 +206,46 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
         })
     }
 
-    /// Process the requests in the request queue
+    /// Reads the request of a request queue chain, and its response
+    /// descriptor.
+    fn parse_request(desc_chain: &GpioDescriptorChain) -> Result<(VirtioGpioRequest, Descriptor)> {
+        let descriptors: Vec<_> = desc_chain.clone().collect();
+        if descriptors.len() != 2 {
+            return Err(Error::UnexpectedDescriptorCount(descriptors.len()));
+        }
+
+        let desc_request = descriptors[0];
+        if desc_request.is_write_only() {
+            return Err(Error::UnexpectedWriteOnlyDescriptor(0));
+        }
+
+        if desc_request.len() as usize != size_of::<VirtioGpioRequest>() {
+            return Err(Error::UnexpectedDescriptorSize(
+                size_of::<VirtioGpioRequest>(),
+                desc_request.len(),
+            ));
+        }
+
+        let request = desc_chain
+            .memory()
+            .read_obj::<VirtioGpioRequest>(desc_request.addr())
+            .map_err(|_| Error::DescriptorReadFailed)?;
+
+        let desc_response = descriptors[1];
+        if !desc_response.is_write_only() {
+            return Err(Error::UnexpectedReadableDescriptor(1));
+        }
+
+        // Room for the status at least.
+        if desc_response.len() == 0 {
+            return Err(Error::UnexpectedDescriptorSize(1, 0));
+        }
+
+        Ok((request, desc_response))
+    }
+
+    /// Process the requests in the request queue. A chain that cannot be
+    /// served is returned with an error, and the others are served.
     fn process_requests(
         &self,
         requests: Vec<GpioDescriptorChain>,
@@ -196,32 +256,13 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
         }
 
         for desc_chain in requests {
-            let descriptors: Vec<_> = desc_chain.clone().collect();
-            if descriptors.len() != 2 {
-                return Err(Error::UnexpectedDescriptorCount(descriptors.len()));
-            }
-
-            let desc_request = descriptors[0];
-            if desc_request.is_write_only() {
-                return Err(Error::UnexpectedWriteOnlyDescriptor(0));
-            }
-
-            if desc_request.len() as usize != size_of::<VirtioGpioRequest>() {
-                return Err(Error::UnexpectedDescriptorSize(
-                    size_of::<VirtioGpioRequest>(),
-                    desc_request.len(),
-                ));
-            }
-
-            let request = desc_chain
-                .memory()
-                .read_obj::<VirtioGpioRequest>(desc_request.addr())
-                .map_err(|_| Error::DescriptorReadFailed)?;
-
-            let desc_response = descriptors[1];
-            if !desc_response.is_write_only() {
-                return Err(Error::UnexpectedReadableDescriptor(1));
-            }
+            let (request, desc_response) = match Self::parse_request(&desc_chain) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    return_bad_chain(vring, &desc_chain, e, VIRTIO_GPIO_STATUS_ERR);
+                    continue;
+                }
+            };
 
             let response = match self.controller.operation(
                 request.rtype.to_native(),
@@ -229,11 +270,11 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
                 request.value.to_native(),
             ) {
                 Ok(mut data) => {
-                    if data.len() != (desc_response.len() - 1) as usize {
+                    if data.len() + 1 != desc_response.len() as usize {
                         error!(
                             "Invalid response size, expected {}, received {}",
-                            desc_response.len(),
-                            data.len()
+                            data.len() + 1,
+                            desc_response.len()
                         );
                         vec![VIRTIO_GPIO_STATUS_ERR, 0]
                     } else {
@@ -249,15 +290,21 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
                 }
             };
 
-            desc_chain
+            // An error response is two bytes, whatever the buffer the guest
+            // gave: never write past it.
+            let response = &response[..response.len().min(desc_response.len() as usize)];
+            let len = match desc_chain
                 .memory()
-                .write_slice(response.as_slice(), desc_response.addr())
-                .map_err(|_| Error::DescriptorWriteFailed)?;
-
-            if vring
-                .add_used(desc_chain.head_index(), desc_response.len())
-                .is_err()
+                .write_slice(response, desc_response.addr())
             {
+                Ok(()) => response.len() as u32,
+                Err(_) => {
+                    warn!("{}", Error::DescriptorWriteFailed);
+                    0
+                }
+            };
+
+            if vring.add_used(desc_chain.head_index(), len).is_err() {
                 error!("Couldn't return used descriptors to the ring");
             }
         }
@@ -267,12 +314,18 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
 
     /// Process the messages in the vring and dispatch replies
     fn process_request_queue(&self, vring: &VringRwLock) -> Result<()> {
-        let requests: Vec<_> = vring
+        let requests: Vec<_> = match vring
             .get_mut()
             .get_queue_mut()
             .iter(self.mem.as_ref().unwrap().memory())
-            .map_err(|_| Error::DescriptorNotFound)?
-            .collect();
+        {
+            Ok(iter) => iter.collect(),
+            // The guest's available ring is broken: wait for the next kick.
+            Err(e) => {
+                warn!("{}: {e}", Error::DescriptorNotFound);
+                return Ok(());
+            }
+        };
 
         if self.process_requests(requests, vring)? {
             // Send notification once all the requests are processed
@@ -330,7 +383,48 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
         }));
     }
 
-    /// Process the requests in the event queue
+    /// Reads the request of an event queue chain, and its response
+    /// descriptor.
+    fn parse_event(desc_chain: &GpioDescriptorChain) -> Result<(VirtioGpioIrqRequest, Descriptor)> {
+        let descriptors: Vec<_> = desc_chain.clone().collect();
+        if descriptors.len() != 2 {
+            return Err(Error::UnexpectedDescriptorCount(descriptors.len()));
+        }
+
+        let desc_request = descriptors[0];
+        if desc_request.is_write_only() {
+            return Err(Error::UnexpectedWriteOnlyDescriptor(0));
+        }
+
+        if desc_request.len() as usize != size_of::<VirtioGpioIrqRequest>() {
+            return Err(Error::UnexpectedDescriptorSize(
+                size_of::<VirtioGpioIrqRequest>(),
+                desc_request.len(),
+            ));
+        }
+
+        let request = desc_chain
+            .memory()
+            .read_obj::<VirtioGpioIrqRequest>(desc_request.addr())
+            .map_err(|_| Error::DescriptorReadFailed)?;
+
+        let desc_response = descriptors[1];
+        if !desc_response.is_write_only() {
+            return Err(Error::UnexpectedReadableDescriptor(1));
+        }
+
+        if desc_response.len() as usize != size_of::<VirtioGpioIrqResponse>() {
+            return Err(Error::UnexpectedDescriptorSize(
+                size_of::<VirtioGpioIrqResponse>(),
+                desc_response.len(),
+            ));
+        }
+
+        Ok((request, desc_response))
+    }
+
+    /// Process the requests in the event queue. A chain that cannot be
+    /// served is returned at once, and the others are served.
     fn process_events(
         &mut self,
         requests: Vec<GpioDescriptorChain>,
@@ -340,47 +434,25 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
             return Ok(());
         }
 
+        let mut refused = false;
         for desc_chain in requests {
-            let descriptors: Vec<_> = desc_chain.clone().collect();
-            if descriptors.len() != 2 {
-                return Err(Error::UnexpectedDescriptorCount(descriptors.len()));
+            match Self::parse_event(&desc_chain) {
+                Ok((request, desc_response)) => self.process_event(
+                    vring,
+                    desc_chain,
+                    request.gpio.to_native(),
+                    desc_response.addr(),
+                ),
+                Err(e) => {
+                    return_bad_chain(vring, &desc_chain, e, VIRTIO_GPIO_IRQ_STATUS_INVALID);
+                    refused = true;
+                }
             }
+        }
 
-            let desc_request = descriptors[0];
-            if desc_request.is_write_only() {
-                return Err(Error::UnexpectedWriteOnlyDescriptor(0));
-            }
-
-            if desc_request.len() as usize != size_of::<VirtioGpioIrqRequest>() {
-                return Err(Error::UnexpectedDescriptorSize(
-                    size_of::<VirtioGpioIrqRequest>(),
-                    desc_request.len(),
-                ));
-            }
-
-            let request = desc_chain
-                .memory()
-                .read_obj::<VirtioGpioIrqRequest>(desc_request.addr())
-                .map_err(|_| Error::DescriptorReadFailed)?;
-
-            let desc_response = descriptors[1];
-            if !desc_response.is_write_only() {
-                return Err(Error::UnexpectedReadableDescriptor(1));
-            }
-
-            if desc_response.len() as usize != size_of::<VirtioGpioIrqResponse>() {
-                return Err(Error::UnexpectedDescriptorSize(
-                    size_of::<VirtioGpioIrqResponse>(),
-                    desc_response.len(),
-                ));
-            }
-
-            self.process_event(
-                vring,
-                desc_chain,
-                request.gpio.to_native(),
-                desc_response.addr(),
-            );
+        // process_event() signals the chains it answers itself.
+        if refused && vring.signal_used_queue().is_err() {
+            error!("Couldn't signal used queue");
         }
 
         Ok(())
@@ -388,12 +460,18 @@ impl<D: GpioDevice> VhostUserGpioBackend<D> {
 
     /// Process the messages in the vring and dispatch replies
     fn process_event_queue(&mut self, vring: &VringRwLock) -> Result<()> {
-        let requests: Vec<_> = vring
+        let requests: Vec<_> = match vring
             .get_mut()
             .get_queue_mut()
             .iter(self.mem.as_ref().unwrap().memory())
-            .map_err(|_| Error::DescriptorNotFound)?
-            .collect();
+        {
+            Ok(iter) => iter.collect(),
+            // The guest's available ring is broken: wait for the next kick.
+            Err(e) => {
+                warn!("{}: {e}", Error::DescriptorNotFound);
+                return Ok(());
+            }
+        };
 
         self.process_events(requests, vring)?;
         Ok(())
@@ -760,9 +838,7 @@ mod tests {
         let len: Vec<u32> = vec![0];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_request(&desc_chain).unwrap_err(),
             Error::UnexpectedDescriptorCount(1)
         );
 
@@ -771,9 +847,7 @@ mod tests {
         let len: Vec<u32> = vec![0, 0, 0];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_request(&desc_chain).unwrap_err(),
             Error::UnexpectedDescriptorCount(3)
         );
 
@@ -782,9 +856,7 @@ mod tests {
         let len: Vec<u32> = vec![size_of::<VirtioGpioRequest>() as u32, 2];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_request(&desc_chain).unwrap_err(),
             Error::UnexpectedWriteOnlyDescriptor(0)
         );
 
@@ -794,9 +866,7 @@ mod tests {
         let len: Vec<u32> = vec![size_of::<VirtioGpioRequest>() as u32, 2];
         let desc_chain = prepare_desc_chain_dummy(Some(addr), flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_request(&desc_chain).unwrap_err(),
             Error::DescriptorReadFailed
         );
 
@@ -805,9 +875,7 @@ mod tests {
         let len: Vec<u32> = vec![100, 2];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_request(&desc_chain).unwrap_err(),
             Error::UnexpectedDescriptorSize(size_of::<VirtioGpioRequest>(), 100)
         );
 
@@ -816,23 +884,17 @@ mod tests {
         let len: Vec<u32> = vec![size_of::<VirtioGpioRequest>() as u32, 2];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_request(&desc_chain).unwrap_err(),
             Error::UnexpectedReadableDescriptor(1)
         );
 
-        // Invalid in hdr address.
+        // Invalid in hdr address: the chain is returned, with nothing
+        // written.
         let addr: Vec<u64> = vec![0, 0x10000];
         let flags: Vec<u16> = vec![0, VRING_DESC_F_WRITE as u16];
         let len: Vec<u32> = vec![size_of::<VirtioGpioRequest>() as u32, 2];
         let desc_chain = prepare_desc_chain_dummy(Some(addr), flags, len);
-        assert_eq!(
-            backend
-                .process_requests(vec![desc_chain], &vring)
-                .unwrap_err(),
-            Error::DescriptorWriteFailed
-        );
+        backend.process_requests(vec![desc_chain], &vring).unwrap();
 
         // Invalid in hdr length.
         let desc_chain =
@@ -908,6 +970,172 @@ mod tests {
         }
         assert_eq!(device.waits_started.load(Ordering::SeqCst), 1);
         assert_eq!(device.waits_finished.load(Ordering::SeqCst), 1);
+    }
+
+    // The used ring of a vring set up by used_ring_vring(): (id, len) of
+    // each element so far.
+    fn used_elements(mem: &GuestMemoryAtomic<GuestMemoryMmap>) -> Vec<(u32, u32)> {
+        let mem = mem.memory();
+        let used = GuestAddress(0x300);
+        let idx: u16 = mem.read_obj(used.unchecked_add(2)).unwrap();
+        (0..u64::from(idx))
+            .map(|i| {
+                let elem = used.unchecked_add(4 + 8 * i);
+                (
+                    mem.read_obj(elem).unwrap(),
+                    mem.read_obj(elem.unchecked_add(4)).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    // A vring whose used ring is at 0x300 of `mem`.
+    fn used_ring_vring(mem: &GuestMemoryAtomic<GuestMemoryMmap>) -> VringRwLock {
+        let vring = VringRwLock::new(mem.clone(), 16).unwrap();
+        vring.set_queue_size(16);
+        vring.set_queue_info(0x100, 0x200, 0x300).unwrap();
+        vring.set_queue_ready(true);
+        vring
+    }
+
+    #[test]
+    fn test_gpio_process_requests_bad_chain() {
+        const NGPIO: u16 = 8;
+        let device = MockGpioDevice::new(NGPIO);
+        let controller = GpioController::new(device).unwrap();
+        let backend = VhostUserGpioBackend::new(controller).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = used_ring_vring(&mem);
+
+        // A valid request, a chain with a readable response descriptor, a
+        // chain of one readable descriptor and another valid request.
+        let first =
+            prepare_request_desc_chain(GuestAddress(0), VIRTIO_GPIO_MSG_GET_DIRECTION, 1, 0, 1);
+        let readable = prepare_desc_chain_dummy(
+            None,
+            vec![0, 0],
+            vec![size_of::<VirtioGpioRequest>() as u32, 2],
+        );
+        let lone = prepare_desc_chain_dummy(None, vec![0], vec![8]);
+        let last =
+            prepare_request_desc_chain(GuestAddress(0), VIRTIO_GPIO_MSG_GET_DIRECTION, 2, 0, 1);
+        backend
+            .process_requests(vec![first.clone(), readable, lone, last.clone()], &vring)
+            .unwrap();
+
+        // Every chain is returned, the bad ones with nothing written: both
+        // have a readable last descriptor.
+        let used: Vec<u32> = used_elements(&mem).iter().map(|e| e.1).collect();
+        assert_eq!(used, vec![2, 0, 0, 2]);
+        validate_desc_chains(vec![first, last], VIRTIO_GPIO_STATUS_OK, None);
+
+        // A bad chain with a writable last descriptor gets an error status.
+        let three = prepare_desc_chain_dummy(
+            None,
+            vec![0, 0, VRING_DESC_F_WRITE as u16],
+            vec![size_of::<VirtioGpioRequest>() as u32, 2, 2],
+        );
+        let descriptors: Vec<_> = three.clone().collect();
+        three
+            .memory()
+            .write_obj(0xaau8, descriptors[2].addr())
+            .unwrap();
+        backend
+            .process_requests(vec![three.clone()], &vring)
+            .unwrap();
+        assert_eq!(used_elements(&mem).last().unwrap().1, 1);
+        assert_eq!(
+            three
+                .memory()
+                .read_obj::<u8>(descriptors[2].addr())
+                .unwrap(),
+            VIRTIO_GPIO_STATUS_ERR
+        );
+    }
+
+    #[test]
+    fn test_gpio_process_requests_response_len() {
+        const NGPIO: u16 = 8;
+        let device = MockGpioDevice::new(NGPIO);
+        let controller = GpioController::new(device).unwrap();
+        let backend = VhostUserGpioBackend::new(controller).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = used_ring_vring(&mem);
+
+        // A failing request (an unknown type) with room for the status only:
+        // the byte after the buffer is left alone.
+        let desc_chain = prepare_request_desc_chain(GuestAddress(0), 100, 1, 0, 0);
+        let response = desc_chain.clone().nth(1).unwrap();
+        let after = response.addr().unchecked_add(1);
+        desc_chain.memory().write_obj(0xaau8, after).unwrap();
+        backend
+            .process_requests(vec![desc_chain.clone()], &vring)
+            .unwrap();
+        validate_desc_chains(vec![desc_chain.clone()], VIRTIO_GPIO_STATUS_ERR, None);
+        assert_eq!(desc_chain.memory().read_obj::<u8>(after).unwrap(), 0xaa);
+        assert_eq!(used_elements(&mem).last().unwrap().1, 1);
+
+        // A response buffer of no bytes is refused without a write.
+        let request = VirtioGpioRequest {
+            rtype: From::from(VIRTIO_GPIO_MSG_GET_DIRECTION),
+            gpio: From::from(1),
+            value: From::from(0),
+        };
+        let desc_chain = prepare_desc_chain(GuestAddress(0), request, 0);
+        assert_eq!(
+            VhostUserGpioBackend::<MockGpioDevice>::parse_request(&desc_chain).unwrap_err(),
+            Error::UnexpectedDescriptorSize(1, 0)
+        );
+        backend.process_requests(vec![desc_chain], &vring).unwrap();
+        assert_eq!(used_elements(&mem).last().unwrap().1, 0);
+
+        // A failing request with a long buffer gets the two bytes written.
+        let desc_chain = prepare_request_desc_chain(GuestAddress(0), 100, 1, 0, 9);
+        backend
+            .process_requests(vec![desc_chain.clone()], &vring)
+            .unwrap();
+        validate_desc_chains(vec![desc_chain], VIRTIO_GPIO_STATUS_ERR, None);
+        assert_eq!(used_elements(&mem).last().unwrap().1, 2);
+
+        // So does one whose buffer doesn't fit the answer.
+        let desc_chain =
+            prepare_request_desc_chain(GuestAddress(0), VIRTIO_GPIO_MSG_GET_DIRECTION, 1, 0, 3);
+        backend
+            .process_requests(vec![desc_chain.clone()], &vring)
+            .unwrap();
+        validate_desc_chains(vec![desc_chain], VIRTIO_GPIO_STATUS_ERR, None);
+        assert_eq!(used_elements(&mem).last().unwrap().1, 2);
+    }
+
+    #[test]
+    fn test_gpio_process_events_bad_chain() {
+        const NGPIO: u16 = 8;
+        let device = MockGpioDevice::new(NGPIO);
+        let controller = GpioController::new(device).unwrap();
+        let mut backend = VhostUserGpioBackend::new(controller).unwrap();
+        let mem = GuestMemoryAtomic::new(
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+        );
+        let vring = used_ring_vring(&mem);
+
+        // A buffer whose response is too long, then a buffer for a line
+        // without an interrupt type, which is answered at once.
+        let long = prepare_desc_chain_dummy(
+            None,
+            vec![0, VRING_DESC_F_WRITE as u16],
+            vec![size_of::<VirtioGpioIrqRequest>() as u32, 4],
+        );
+        let valid = prepare_event_desc_chain(GuestAddress(0), 1);
+        backend
+            .process_events(vec![long.clone(), valid.clone()], &vring)
+            .unwrap();
+
+        assert_eq!(used_elements(&mem).len(), 2);
+        validate_desc_chains(vec![long, valid], VIRTIO_GPIO_IRQ_STATUS_INVALID, None);
     }
 
     #[test]
@@ -1066,9 +1294,7 @@ mod tests {
         let len: Vec<u32> = vec![0];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_events(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_event(&desc_chain).unwrap_err(),
             Error::UnexpectedDescriptorCount(1)
         );
 
@@ -1077,9 +1303,7 @@ mod tests {
         let len: Vec<u32> = vec![0, 0, 0];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_events(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_event(&desc_chain).unwrap_err(),
             Error::UnexpectedDescriptorCount(3)
         );
 
@@ -1091,9 +1315,7 @@ mod tests {
         ];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_events(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_event(&desc_chain).unwrap_err(),
             Error::UnexpectedWriteOnlyDescriptor(0)
         );
 
@@ -1106,9 +1328,7 @@ mod tests {
         ];
         let desc_chain = prepare_desc_chain_dummy(Some(addr), flags, len);
         assert_eq!(
-            backend
-                .process_events(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_event(&desc_chain).unwrap_err(),
             Error::DescriptorReadFailed
         );
 
@@ -1117,9 +1337,7 @@ mod tests {
         let len: Vec<u32> = vec![100, size_of::<VirtioGpioIrqResponse>() as u32];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_events(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_event(&desc_chain).unwrap_err(),
             Error::UnexpectedDescriptorSize(size_of::<VirtioGpioIrqRequest>(), 100)
         );
 
@@ -1131,9 +1349,7 @@ mod tests {
         ];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_events(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_event(&desc_chain).unwrap_err(),
             Error::UnexpectedReadableDescriptor(1)
         );
 
@@ -1142,9 +1358,7 @@ mod tests {
         let len: Vec<u32> = vec![size_of::<VirtioGpioIrqRequest>() as u32, 100];
         let desc_chain = prepare_desc_chain_dummy(None, flags, len);
         assert_eq!(
-            backend
-                .process_events(vec![desc_chain], &vring)
-                .unwrap_err(),
+            VhostUserGpioBackend::<MockGpioDevice>::parse_event(&desc_chain).unwrap_err(),
             Error::UnexpectedDescriptorSize(size_of::<VirtioGpioIrqResponse>(), 100)
         );
 

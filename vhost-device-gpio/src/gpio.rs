@@ -41,8 +41,6 @@ pub enum Error {
     GpioIrqTypeInvalid(u16),
     #[error("Gpio irq type not supported {0}")]
     GpioIrqTypeNotSupported(u16),
-    #[error("Gpio irq type same as current {0}")]
-    GpioIrqTypeNoChange(u16),
     #[error("Gpio irq not enabled yet")]
     GpioIrqNotEnabled,
     #[error(
@@ -505,9 +503,10 @@ impl<D: GpioDevice> GpioController<D> {
         let state = &mut self.state[gpio as usize].write().unwrap();
         let prev_irq_type = state.irq_type;
 
-        // New irq type same as current one.
+        // Nothing to change: Linux sets VIRTIO_GPIO_IRQ_TYPE_NONE on lines
+        // that already have it.
         if irq_type == prev_irq_type {
-            return Err(Error::GpioIrqTypeNoChange(irq_type));
+            return Ok(());
         }
 
         // Must configure to VIRTIO_GPIO_IRQ_TYPE_NONE first before changing irq type.
@@ -892,18 +891,6 @@ pub(crate) mod tests {
                 Error::GpioIrqTypeInvalid(VIRTIO_GPIO_IRQ_TYPE_ALL + 1)
             );
 
-            // Set irq type level none -> none
-            assert_eq!(
-                controller
-                    .operation(
-                        VIRTIO_GPIO_MSG_IRQ_TYPE,
-                        gpio,
-                        VIRTIO_GPIO_IRQ_TYPE_NONE as u32,
-                    )
-                    .unwrap_err(),
-                Error::GpioIrqTypeNoChange(VIRTIO_GPIO_IRQ_TYPE_NONE)
-            );
-
             // Set irq type level rising -> falling, without intermediate none
             controller
                 .operation(
@@ -923,6 +910,27 @@ pub(crate) mod tests {
                     .unwrap_err(),
                 Error::GpioOldIrqTypeValid(VIRTIO_GPIO_IRQ_TYPE_EDGE_RISING)
             );
+        }
+    }
+
+    #[test]
+    fn test_gpio_set_irq_type_unchanged() {
+        const NGPIO: u16 = 8;
+        let device = MockGpioDevice::new(NGPIO);
+        let controller = GpioController::new(device).unwrap();
+
+        for gpio in 0..NGPIO {
+            for irq_type in [VIRTIO_GPIO_IRQ_TYPE_NONE, VIRTIO_GPIO_IRQ_TYPE_EDGE_RISING] {
+                for _ in 0..2 {
+                    assert_eq!(
+                        controller
+                            .operation(VIRTIO_GPIO_MSG_IRQ_TYPE, gpio, irq_type as u32)
+                            .unwrap(),
+                        vec![0]
+                    );
+                    assert_eq!(controller.irq_type(gpio), irq_type);
+                }
+            }
         }
     }
 
