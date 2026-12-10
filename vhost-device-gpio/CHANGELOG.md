@@ -27,6 +27,9 @@
 - Never write a response past the guest's buffer, refuse a buffer
   without room for the status, and count only the bytes written in
   the used length
+- Accept `IRQ_TYPE` with the type a line already has, which Linux
+  sends for lines that are already disabled
+- Offer queues of up to 1024 entries, as QEMU on arm64 sets them
 
 ### Deprecated
 
