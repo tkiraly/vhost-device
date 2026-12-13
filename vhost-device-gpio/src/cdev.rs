@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use vmm_sys_util::{ioctl::ioctl_with_mut_ref, ioctl_ior_nr, ioctl_iowr_nr};
+use vmm_sys_util::{eventfd::EventFd, ioctl::ioctl_with_mut_ref, ioctl_ior_nr, ioctl_iowr_nr};
 
 use crate::{
     gpio::{Error, GpioDevice, Result},
@@ -195,6 +195,11 @@ pub(crate) struct CdevDevice {
     chip: File,
     ngpio: u16,
     state: Vec<Mutex<CdevLineState>>,
+    // Written when a line's interrupt is disabled, so that a thread waiting
+    // in wait_for_interrupt() returns at once: the guest may enable it
+    // again right away, and Linux warns if the event buffer it queued
+    // before has not come back by then (virtio_gpio_irq_prepare()).
+    wake: Vec<EventFd>,
 }
 
 impl CdevDevice {
@@ -206,7 +211,26 @@ impl CdevDevice {
         let ngpio = u16::try_from(info.lines).map_err(|_| Error::GpioInvalid(u16::MAX))?;
         let mut state = Vec::new();
         state.resize_with(ngpio.into(), Default::default);
-        Ok(CdevDevice { chip, ngpio, state })
+        let wake = (0..ngpio)
+            .map(|_| {
+                EventFd::new(libc::EFD_NONBLOCK)
+                    .map_err(|e| Error::CdevFailed(e.raw_os_error().unwrap_or(0)))
+            })
+            .collect::<Result<_>>()?;
+        Ok(CdevDevice {
+            chip,
+            ngpio,
+            state,
+            wake,
+        })
+    }
+
+    /// Line `gpio`'s interrupt is off: wakes a thread waiting for it.
+    fn irq_off(&self, gpio: u16, state: &mut CdevLineState) {
+        if state.irq {
+            state.irq = false;
+            let _ = self.wake[gpio as usize].write(1);
+        }
     }
 
     fn line_info(&self, gpio: u16) -> Result<GpioV2LineInfo> {
@@ -273,8 +297,8 @@ impl GpioDevice for CdevDevice {
         let mut state = self.state[gpio as usize].lock().unwrap();
         let config = match dir {
             VIRTIO_GPIO_DIRECTION_NONE => {
+                self.irq_off(gpio, &mut state);
                 state.request = None;
-                state.irq = false;
                 return Ok(());
             }
             VIRTIO_GPIO_DIRECTION_IN => line_config(GPIO_V2_LINE_FLAG_INPUT, None),
@@ -282,7 +306,7 @@ impl GpioDevice for CdevDevice {
             _ => return Err(Error::GpioDirectionInvalid(value)),
         };
         // A new direction ends edge detection.
-        state.irq = false;
+        self.irq_off(gpio, &mut state);
         self.configure(gpio, &mut state, config)
     }
 
@@ -331,7 +355,11 @@ impl GpioDevice for CdevDevice {
         if edges != 0 || input {
             self.configure(gpio, &mut state, line_config(flags, None))?;
         }
-        state.irq = edges != 0;
+        if edges == 0 {
+            self.irq_off(gpio, &mut state);
+        } else {
+            state.irq = true;
+        }
         Ok(())
     }
 
@@ -349,13 +377,14 @@ impl GpioDevice for CdevDevice {
                 .clone()
                 .ok_or(Error::GpioLineRequestNotConfigured)?
         };
-        let mut pfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
+        let wake = &self.wake[gpio as usize];
+        let mut pfd = [fd.as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
             events: libc::POLLIN,
             revents: 0,
-        };
-        // SAFETY: one valid pollfd.
-        match unsafe { libc::poll(&mut pfd, 1, 1000) } {
+        });
+        // SAFETY: two valid pollfds.
+        match unsafe { libc::poll(pfd.as_mut_ptr(), 2, 1000) } {
             0 => return Ok(false),
             n if n < 0 => {
                 let e = errno();
@@ -367,9 +396,17 @@ impl GpioDevice for CdevDevice {
             }
             _ => {}
         }
+        if pfd[1].revents != 0 {
+            let _ = wake.read();
+        }
         let state = self.state[gpio as usize].lock().unwrap();
         if !state.irq {
             return Err(Error::GpioIrqNotEnabled);
+        }
+        // Woken only, the interrupt enabled again meanwhile: wait anew (the
+        // request's descriptor blocks).
+        if pfd[0].revents & libc::POLLIN == 0 {
+            return Ok(false);
         }
         let mut event = GpioV2LineEvent::default();
         let size = std::mem::size_of::<GpioV2LineEvent>();
