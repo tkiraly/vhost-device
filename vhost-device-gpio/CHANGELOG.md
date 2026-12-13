@@ -12,6 +12,10 @@
 - The `phys` feature, on by default, serves host gpiochips through
   libgpiod; without it the library builds without libgpiod
 
+- The `cdev` feature serves host gpiochips through the kernel's GPIO
+  character device directly, without libgpiod, so the binary also
+  builds for musl targets
+
 ### Changed
 
 - Split into a library crate and a binary crate

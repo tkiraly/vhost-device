@@ -16,10 +16,14 @@ use thiserror::Error as ThisError;
 use vhost_user_backend::VhostUserDaemon;
 use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
 
+#[cfg(feature = "cdev")]
+use crate::cdev::CdevDevice as PhysDevice;
+#[cfg(not(feature = "cdev"))]
+use crate::gpio::PhysDevice;
 #[cfg(any(test, feature = "mock_gpio"))]
 use crate::mock_gpio::MockGpioDevice;
 use crate::{
-    gpio::{GpioController, GpioDevice, PhysDevice},
+    gpio::{GpioController, GpioDevice},
     vhu_gpio::VhostUserGpioBackend,
 };
 

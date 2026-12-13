@@ -47,6 +47,14 @@ vhost-device-gpio [OPTIONS] --socket-path <SOCKET_PATH> --device-list <DEVICE_LI
   with "<socket-path>0" path.
 ```
 
+## Without libgpiod
+
+The `cdev` feature serves the host's gpiochips through the kernel's GPIO
+character device (its v2 uAPI, Linux 5.10 or later) directly, instead of
+through libgpiod, so the backend also builds for musl targets, statically:
+
+    cargo build --target aarch64-unknown-linux-musl --features cdev
+
 ## MockGpioDevice support
 
 As connecting VM guests to random GPIO pins on your host is generally
