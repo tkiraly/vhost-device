@@ -35,6 +35,15 @@ vhost-device-spi [OPTIONS]
   Here,
       X: is spi controller's bus number.
       Y: is chip select index.
+
+ --hold-cs
+
+  Keep chip select asserted after a request whose cs_change is 0, until the
+  next request, as the virtio spec says, also when that request comes with a
+  later notification (Linux's cs_change hint on the last transfer of the
+  host's message). For a guest driver that sets cs_change on the last
+  transfer of each message: without it, the requests of one notification
+  are one host message, and chip select goes up after them.
 ```
 
 ## Examples
