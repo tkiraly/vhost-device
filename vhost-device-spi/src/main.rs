@@ -60,6 +60,13 @@ struct SpiArgs {
     /// SPI device full path
     #[clap(short = 'l', long)]
     device: PathBuf,
+
+    /// Keep chip select asserted after a request whose cs_change is 0, until
+    /// the next request, as the virtio spec says, rather than ending the
+    /// host's message with each batch of requests. For a guest driver that
+    /// sets cs_change on the last transfer of each message.
+    #[clap(long)]
+    hold_cs: bool,
 }
 
 #[derive(PartialEq, Debug)]
@@ -67,6 +74,7 @@ struct SpiConfiguration {
     socket_path: PathBuf,
     socket_count: usize,
     device: PathBuf,
+    hold_cs: bool,
 }
 
 impl SpiConfiguration {
@@ -75,6 +83,7 @@ impl SpiConfiguration {
             socket_path: args.socket_path,
             socket_count: args.socket_count.get(),
             device: args.device,
+            hold_cs: args.hold_cs,
         })
     }
 }
@@ -102,11 +111,13 @@ impl SpiConfiguration {
 pub(crate) fn start_backend_server<D: 'static + SpiDevice + Send + Sync>(
     socket: PathBuf,
     device: PathBuf,
+    hold_cs: bool,
 ) -> Result<()> {
     loop {
         let spi_dev = D::open(&device).map_err(Error::AccessDeviceFailure)?;
-        let spi_ctrl =
-            Arc::new(SpiController::<D>::new(spi_dev).map_err(Error::AccessDeviceFailure)?);
+        let mut spi_ctrl = SpiController::<D>::new(spi_dev).map_err(Error::AccessDeviceFailure)?;
+        spi_ctrl.set_hold_cs(hold_cs);
+        let spi_ctrl = Arc::new(spi_ctrl);
 
         let backend = Arc::new(RwLock::new(
             VhostUserSpiBackend::new(spi_ctrl.clone()).map_err(Error::CouldNotCreateBackend)?,
@@ -136,12 +147,14 @@ fn start_backend<D: 'static + SpiDevice + Send + Sync>(args: SpiArgs) -> Result<
         let sender = senders.clone();
 
         let device_ref = config.device.clone();
+        let hold_cs = config.hold_cs;
 
         let handle = thread::Builder::new()
             .name(name.clone())
             .spawn(move || {
-                let result =
-                    std::panic::catch_unwind(move || start_backend_server::<D>(socket, device_ref));
+                let result = std::panic::catch_unwind(move || {
+                    start_backend_server::<D>(socket, device_ref, hold_cs)
+                });
 
                 sender.send(thread_id).unwrap();
 
@@ -190,6 +203,7 @@ pub(crate) mod tests {
                 socket_count: NonZeroUsize::new(count)
                     .expect("Socket count must be a non-zero value"),
                 device: PathBuf::from(device),
+                hold_cs: false,
             }
         }
     }

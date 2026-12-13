@@ -473,6 +473,7 @@ impl SpiDevice for PhysDevice {
 pub(crate) struct SpiController<D: SpiDevice> {
     device: D,
     config: VirtioSpiConfig,
+    hold_cs: bool,
 }
 
 impl<D: SpiDevice> SpiController<D> {
@@ -480,7 +481,22 @@ impl<D: SpiDevice> SpiController<D> {
     pub(crate) fn new(device: D) -> Result<SpiController<D>> {
         let config: VirtioSpiConfig = device.detect_supported_features()?;
 
-        Ok(SpiController { device, config })
+        Ok(SpiController {
+            device,
+            config,
+            hold_cs: false,
+        })
+    }
+
+    /// With `hold_cs`, a request with cs_change 0 leaves chip select asserted
+    /// until the next request, as the virtio spec says (cs_change: whether
+    /// to deselect the device before the next transfer), also when that
+    /// request comes in a later batch: the last transfer of the host's
+    /// message then carries Linux's cs_change hint, which keeps chip select
+    /// asserted after the message. Without it, each batch of requests is a
+    /// message of its own, and chip select goes up after it.
+    pub(crate) fn set_hold_cs(&mut self, hold_cs: bool) {
+        self.hold_cs = hold_cs;
     }
 
     pub(crate) fn config(&self) -> &VirtioSpiConfig {
@@ -549,9 +565,24 @@ impl<D: SpiDevice> SpiController<D> {
             }
         }
 
-        self.device.set_mode(trans_mode)?;
+        if self.hold_cs {
+            // In a Linux message, cs_change on the last transfer means the
+            // opposite of the virtio request's: keep chip select asserted.
+            if let Some(last) = msgs.last_mut() {
+                last.cs_change = u8::from(last.cs_change == 0);
+            }
+        }
+
+        // Setting the mode is spi_setup(), which deselects the device: only
+        // when this batch needs another one, so a held chip select stays.
+        let set_mode = trans_mode != saved_mode;
+        if set_mode {
+            self.device.set_mode(trans_mode)?;
+        }
         self.device.rdwr(&mut msgs)?;
-        self.device.set_mode(saved_mode)?;
+        if set_mode {
+            self.device.set_mode(saved_mode)?;
+        }
 
         Ok(())
     }
@@ -718,6 +749,10 @@ pub(crate) mod tests {
         set_bpw_result: Result<()>,
         rdwr_result: Result<()>,
         detect_supported_features_result: Result<VirtioSpiConfig>,
+        // What rdwr() was given as each transfer's cs_change, and how often
+        // set_mode() was called.
+        cs_changes: std::sync::Mutex<Vec<u8>>,
+        set_modes: std::sync::Mutex<usize>,
     }
 
     impl Default for DummyDevice {
@@ -745,6 +780,8 @@ pub(crate) mod tests {
                 set_bpw_result: Ok(()),
                 rdwr_result: Ok(()),
                 detect_supported_features_result: Ok(default_config),
+                cs_changes: Default::default(),
+                set_modes: Default::default(),
             }
         }
     }
@@ -775,10 +812,12 @@ pub(crate) mod tests {
         }
 
         fn set_mode(&self, _mode: u32) -> Result<()> {
+            *self.set_modes.lock().unwrap() += 1;
             self.set_mode_result
         }
 
         fn rdwr(&self, reqs: &mut [SpiIocTransfer]) -> Result<()> {
+            *self.cs_changes.lock().unwrap() = reqs.iter().map(|r| r.cs_change).collect();
             for req in reqs {
                 if req.tx_buf != 0 {
                     verify_rdwr_buf(req.tx_buf, req.len);
@@ -861,6 +900,59 @@ pub(crate) mod tests {
 
         spi_dummy_ctrl.transfer(&mut reqs).unwrap();
         verify_rdwr_data(&reqs);
+    }
+
+    fn cs_req(cs_change: u8, mode: u32) -> SpiTransReq {
+        SpiTransReq {
+            tx_buf: Vec::new(),
+            rx_buf: Vec::new(),
+            trans_len: 0,
+            speed_hz: 0,
+            mode,
+            delay_usecs: 0,
+            bits_per_word: 8,
+            cs_change,
+            tx_nbits: 1,
+            rx_nbits: 1,
+            word_delay_usecs: 0,
+            cs_id: 0,
+        }
+    }
+
+    // The cs_change of each transfer rdwr() got, given the requests'.
+    fn host_cs_changes(hold_cs: bool, cs_changes: &[u8]) -> Vec<u8> {
+        let dummy_device = PathBuf::from("spidev0.0");
+        let mut ctrl = SpiController::new(DummyDevice::open(&dummy_device).unwrap()).unwrap();
+        ctrl.set_hold_cs(hold_cs);
+        let mut reqs: Vec<SpiTransReq> = cs_changes.iter().map(|&c| cs_req(c, 0)).collect();
+        ctrl.transfer(&mut reqs).unwrap();
+        let got = ctrl.device.cs_changes.lock().unwrap().clone();
+        got
+    }
+
+    #[test]
+    fn test_hold_cs() {
+        // Without it, the requests' cs_change as they are.
+        assert_eq!(host_cs_changes(false, &[0, 0]), [0, 0]);
+        assert_eq!(host_cs_changes(false, &[1, 1]), [1, 1]);
+        // With it, the last one's flipped: 0 keeps chip select asserted
+        // after the message (Linux's 1), 1 deselects at its end (Linux's 0).
+        assert_eq!(host_cs_changes(true, &[0, 0]), [0, 1]);
+        assert_eq!(host_cs_changes(true, &[1, 1]), [1, 0]);
+        assert_eq!(host_cs_changes(true, &[0]), [1]);
+    }
+
+    #[test]
+    fn test_mode_set_only_when_it_changes() {
+        let dummy_device = PathBuf::from("spidev0.0");
+        let ctrl = SpiController::new(DummyDevice::open(&dummy_device).unwrap()).unwrap();
+        // The device's mode (DummyDevice: 0) needs no spi_setup().
+        ctrl.transfer(&mut [cs_req(0, 0)]).unwrap();
+        assert_eq!(*ctrl.device.set_modes.lock().unwrap(), 0);
+        // Another one is set for the transfer and restored after it.
+        ctrl.transfer(&mut [cs_req(0, ReqMode::CPHA.bits())])
+            .unwrap();
+        assert_eq!(*ctrl.device.set_modes.lock().unwrap(), 2);
     }
 
     #[test]
