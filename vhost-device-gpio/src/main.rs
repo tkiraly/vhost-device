@@ -5,7 +5,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0 or BSD-3-Clause
 
-#[cfg(target_env = "gnu")]
+#[cfg(any(feature = "cdev", all(feature = "phys", target_env = "gnu")))]
 mod cli {
     use std::{path::PathBuf, process::exit};
 
@@ -31,7 +31,8 @@ mod cli {
         socket_count: usize,
 
         /// List of GPIO devices, one for each guest, in the format
-        /// `[s]<N1>[:[s]<N2>]`.
+        /// `[s]<N1>[:[s]<N2>]`; `<N>@<line>[,<line>...]` limits device N
+        /// to those lines.
         #[clap(short = 'l', long)]
         device_list: String,
     }
@@ -135,14 +136,17 @@ mod cli {
     }
 }
 
-#[cfg(target_env = "gnu")]
+#[cfg(any(feature = "cdev", all(feature = "phys", target_env = "gnu")))]
 fn main() {
     cli::gpio_init()
 }
 
 // Rust vmm container (https://github.com/rust-vmm/rust-vmm-container) doesn't
 // have tools to do a musl build at the moment, and adding that support is
-// tricky as well to the container. Skip musl builds until the time pre-built
-// libgpiod library is available for musl.
-#[cfg(target_env = "musl")]
-fn main() {}
+// tricky as well to the container. Without libgpiod (musl, or no phys
+// feature) the binary has a backend only with the cdev feature.
+#[cfg(not(any(feature = "cdev", all(feature = "phys", target_env = "gnu"))))]
+fn main() {
+    eprintln!("vhost-device-gpio was built without a GPIO backend (features phys or cdev)");
+    std::process::exit(1);
+}

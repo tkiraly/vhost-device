@@ -45,7 +45,21 @@ vhost-device-gpio [OPTIONS] --socket-path <SOCKET_PATH> --device-list <DEVICE_LI
   number of devices in the device-list must match the number of sockets in the
   --socket-count. For example, the GPIO device 0 will be allocated to the guest
   with "<socket-path>0" path.
+
+  A device may be limited to some of its lines, <device>@<line>[,<line>...]:
+  the guest then gets those lines as its lines 0, 1, ..., and no other line
+  of that host gpiochip.
+
+      Example: --device-list "0@4,17"
 ```
+
+## Without libgpiod
+
+The `cdev` feature serves the host's gpiochips through the kernel's GPIO
+character device (its v2 uAPI, Linux 5.10 or later) directly, instead of
+through libgpiod, so the backend also builds for musl targets, statically:
+
+    cargo build --target aarch64-unknown-linux-musl --features cdev
 
 ## MockGpioDevice support
 

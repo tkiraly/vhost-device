@@ -14,13 +14,16 @@ edition = "2021"
 [features]
 default = ["phys"]
 phys = ["dep:libgpiod"]
+# Serves host gpiochips through the kernel's GPIO character device
+# directly instead of libgpiod (phys), so it also builds for musl targets.
+# It takes precedence over phys.
+cdev = []
 xen = ["vm-memory/xen", "vhost/xen", "vhost-user-backend/xen"]
 mock_gpio = []
 
 [[bin]]
 name = "vhost-device-gpio"
 path = "src/main.rs"
-required-features = ["phys"]
 
 [dependencies]
 clap = { version = "4.6",  features = ["derive"] }

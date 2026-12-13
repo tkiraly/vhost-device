@@ -6,14 +6,16 @@
 // SPDX-License-Identifier: Apache-2.0 or BSD-3-Clause
 
 use std::sync::RwLock;
-#[cfg(all(feature = "phys", target_env = "gnu"))]
+#[cfg(all(feature = "phys", target_env = "gnu", not(feature = "cdev")))]
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 #[cfg(all(feature = "phys", target_env = "gnu"))]
-use libgpiod::{chip, line, request, Error as LibGpiodError};
+use libgpiod::Error as LibGpiodError;
+#[cfg(all(feature = "phys", target_env = "gnu", not(feature = "cdev")))]
+use libgpiod::{chip, line, request};
 use thiserror::Error as ThisError;
 use vm_memory::{ByteValued, Le16, Le32};
 
@@ -37,6 +39,9 @@ pub enum Error {
     #[cfg(all(feature = "phys", target_env = "gnu"))]
     #[error("Gpiod operation failed {0:?}")]
     GpiodFailed(LibGpiodError),
+    #[cfg(feature = "cdev")]
+    #[error("GPIO character device operation failed: errno {0}")]
+    CdevFailed(i32),
     #[error("Gpio irq type invalid {0}")]
     GpioIrqTypeInvalid(u16),
     #[error("Gpio irq type not supported {0}")]
@@ -99,21 +104,21 @@ pub trait GpioDevice: Send + Sync + 'static {
     fn wait_finished(&self, _gpio: u16) {}
 }
 
-#[cfg(all(feature = "phys", target_env = "gnu"))]
+#[cfg(all(feature = "phys", target_env = "gnu", not(feature = "cdev")))]
 pub(crate) struct PhysLineState {
     // See wait_for_interrupt() for explanation of Arc.
     request: Option<Arc<Mutex<request::Request>>>,
     buffer: Option<request::Buffer>,
 }
 
-#[cfg(all(feature = "phys", target_env = "gnu"))]
+#[cfg(all(feature = "phys", target_env = "gnu", not(feature = "cdev")))]
 pub(crate) struct PhysDevice {
     chip: Mutex<chip::Chip>,
     ngpio: u16,
     state: Vec<Mutex<PhysLineState>>,
 }
 
-#[cfg(all(feature = "phys", target_env = "gnu"))]
+#[cfg(all(feature = "phys", target_env = "gnu", not(feature = "cdev")))]
 impl PhysDevice {
     pub(crate) fn open(device: u32) -> Result<Self> {
         let path = format!("/dev/gpiochip{device}");
@@ -137,7 +142,7 @@ impl PhysDevice {
     }
 }
 
-#[cfg(all(feature = "phys", target_env = "gnu"))]
+#[cfg(all(feature = "phys", target_env = "gnu", not(feature = "cdev")))]
 impl GpioDevice for PhysDevice {
     fn num_gpios(&self) -> Result<u16> {
         Ok(self.ngpio)
