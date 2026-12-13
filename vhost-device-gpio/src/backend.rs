@@ -24,6 +24,7 @@ use crate::gpio::PhysDevice;
 use crate::mock_gpio::MockGpioDevice;
 use crate::{
     gpio::{GpioController, GpioDevice},
+    lines::Lines,
     vhu_gpio::VhostUserGpioBackend,
 };
 
@@ -38,6 +39,8 @@ pub enum Error {
     DeviceCountMismatch(usize, usize),
     #[error("Duplicate device detected: {0}")]
     DeviceDuplicate(u32),
+    #[error("Duplicate line {1} of device {0}")]
+    LineDuplicate(u32, u16),
     #[error("Failed while parsing to integer: {0:?}")]
     ParseFailure(ParseIntError),
     #[error("Could not open gpio device: {0}")]
@@ -52,15 +55,15 @@ pub enum Error {
     ServeFailed(vhost_user_backend::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum GpioDeviceType {
     PhysicalDevice {
         id: u32,
+        /// Only these lines of the chip, as the guest's lines 0, 1, ...
+        lines: Option<Vec<u16>>,
     },
     #[cfg(any(test, feature = "mock_gpio"))]
-    SimulatedDevice {
-        num_gpios: u32,
-    },
+    SimulatedDevice { num_gpios: u32 },
 }
 
 impl GpioDeviceType {
@@ -72,8 +75,26 @@ impl GpioDeviceType {
                 Ok(GpioDeviceType::SimulatedDevice { num_gpios })
             }
             _ => {
-                let id = cfg.parse::<u32>().map_err(Error::ParseFailure)?;
-                Ok(GpioDeviceType::PhysicalDevice { id })
+                let (id, lines) = match cfg.split_once('@') {
+                    Some((id, lines)) => (id, Some(lines)),
+                    None => (cfg, None),
+                };
+                let id = id.parse::<u32>().map_err(Error::ParseFailure)?;
+                let lines = match lines {
+                    None => None,
+                    Some(l) => {
+                        let mut v: Vec<u16> = Vec::new();
+                        for line in l.split(',') {
+                            let line = line.parse::<u16>().map_err(Error::ParseFailure)?;
+                            if v.contains(&line) {
+                                return Err(Error::LineDuplicate(id, line));
+                            }
+                            v.push(line);
+                        }
+                        Some(v)
+                    }
+                };
+                Ok(GpioDeviceType::PhysicalDevice { id, lines })
             }
         }
     }
@@ -89,8 +110,10 @@ impl DeviceConfig {
         Self { inner: Vec::new() }
     }
 
-    fn contains_device(&self, device: GpioDeviceType) -> bool {
-        self.inner.contains(&device)
+    fn contains_device(&self, id: u32) -> bool {
+        self.inner
+            .iter()
+            .any(|d| matches!(d, GpioDeviceType::PhysicalDevice { id: i, .. } if *i == id))
     }
 
     /// The number of devices.
@@ -105,8 +128,8 @@ impl DeviceConfig {
 
     fn push(&mut self, device: GpioDeviceType) -> Result<()> {
         match device {
-            GpioDeviceType::PhysicalDevice { id } => {
-                if self.contains_device(GpioDeviceType::PhysicalDevice { id }) {
+            GpioDeviceType::PhysicalDevice { id, .. } => {
+                if self.contains_device(id) {
                     return Err(Error::DeviceDuplicate(id));
                 }
             }
@@ -165,7 +188,7 @@ pub fn start_backend(config: GpioConfiguration) -> Result<()> {
         let mut socket = config.socket_path.clone();
         socket.as_mut_os_string().push(i.to_string());
 
-        let cfg = config.devices.inner[i];
+        let cfg = config.devices.inner[i].clone();
 
         let handle: JoinHandle<Result<()>> = spawn(move || loop {
             // A separate thread is spawned for each socket and can
@@ -176,14 +199,21 @@ pub fn start_backend(config: GpioConfiguration) -> Result<()> {
             // However if we fail to spawn (due to bad config or
             // other reason) we will bail out of the spawning and
             // propagate the error back to the caller.
-            match cfg {
-                GpioDeviceType::PhysicalDevice { id } => {
-                    let controller = PhysDevice::open(id).map_err(Error::CouldNotOpenDevice)?;
-                    start_device_backend(controller, socket.clone())?;
+            match &cfg {
+                GpioDeviceType::PhysicalDevice { id, lines } => {
+                    let controller = PhysDevice::open(*id).map_err(Error::CouldNotOpenDevice)?;
+                    match lines {
+                        None => start_device_backend(controller, socket.clone())?,
+                        Some(l) => {
+                            let controller = Lines::new(controller, l.clone())
+                                .map_err(Error::CouldNotOpenDevice)?;
+                            start_device_backend(controller, socket.clone())?
+                        }
+                    }
                 }
                 #[cfg(any(test, feature = "mock_gpio"))]
                 GpioDeviceType::SimulatedDevice { num_gpios } => {
-                    let controller = MockGpioDevice::open(num_gpios).unwrap(); // cannot fail
+                    let controller = MockGpioDevice::open(*num_gpios).unwrap(); // cannot fail
                     start_device_backend(controller, socket.clone())?;
                 }
             };
@@ -210,7 +240,7 @@ mod tests {
             DeviceConfig {
                 inner: devices
                     .into_iter()
-                    .map(|id| GpioDeviceType::PhysicalDevice { id })
+                    .map(|id| GpioDeviceType::PhysicalDevice { id, lines: None })
                     .collect(),
             }
         }
@@ -229,15 +259,15 @@ mod tests {
         let mut config = DeviceConfig::new();
 
         config
-            .push(GpioDeviceType::PhysicalDevice { id: 5 })
+            .push(GpioDeviceType::PhysicalDevice { id: 5, lines: None })
             .unwrap();
         config
-            .push(GpioDeviceType::PhysicalDevice { id: 6 })
+            .push(GpioDeviceType::PhysicalDevice { id: 6, lines: None })
             .unwrap();
 
         assert_matches!(
             config
-                .push(GpioDeviceType::PhysicalDevice { id: 5 })
+                .push(GpioDeviceType::PhysicalDevice { id: 5, lines: None })
                 .unwrap_err(),
             Error::DeviceDuplicate(5)
         );
@@ -278,6 +308,37 @@ mod tests {
         };
 
         assert_eq!(config, expected_config);
+    }
+
+    #[test]
+    fn test_gpio_parse_lines() {
+        let devices = DeviceConfig::try_from("0@4,17:1").unwrap();
+        assert_eq!(
+            devices.inner,
+            vec![
+                GpioDeviceType::PhysicalDevice {
+                    id: 0,
+                    lines: Some(vec![4, 17])
+                },
+                GpioDeviceType::PhysicalDevice { id: 1, lines: None },
+            ]
+        );
+        assert_matches!(
+            DeviceConfig::try_from("0@4,4").unwrap_err(),
+            Error::LineDuplicate(0, 4)
+        );
+        assert_matches!(
+            DeviceConfig::try_from("0@4:0@5").unwrap_err(),
+            Error::DeviceDuplicate(0)
+        );
+        assert_matches!(
+            DeviceConfig::try_from("0@").unwrap_err(),
+            Error::ParseFailure(_)
+        );
+        assert_matches!(
+            DeviceConfig::try_from("0@4,x").unwrap_err(),
+            Error::ParseFailure(_)
+        );
     }
 
     #[test]

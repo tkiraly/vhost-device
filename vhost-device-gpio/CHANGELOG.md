@@ -16,6 +16,9 @@
   character device directly, without libgpiod, so the binary also
   builds for musl targets
 
+- A device in the device list may be limited to some of its lines,
+  `<device>@<line>[,<line>...]`, which the guest gets as lines 0, 1, ...
+
 ### Changed
 
 - Split into a library crate and a binary crate

@@ -45,6 +45,12 @@ vhost-device-gpio [OPTIONS] --socket-path <SOCKET_PATH> --device-list <DEVICE_LI
   number of devices in the device-list must match the number of sockets in the
   --socket-count. For example, the GPIO device 0 will be allocated to the guest
   with "<socket-path>0" path.
+
+  A device may be limited to some of its lines, <device>@<line>[,<line>...]:
+  the guest then gets those lines as its lines 0, 1, ..., and no other line
+  of that host gpiochip.
+
+      Example: --device-list "0@4,17"
 ```
 
 ## Without libgpiod

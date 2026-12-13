@@ -5,6 +5,8 @@ mod backend;
 #[cfg(feature = "cdev")]
 mod cdev;
 pub mod gpio;
+#[cfg(any(test, any(feature = "cdev", all(feature = "phys", target_env = "gnu"))))]
+mod lines;
 // Outside tests, only start_backend() serves the mock device.
 #[cfg(any(
     test,
