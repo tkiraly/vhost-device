@@ -24,15 +24,17 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Copy, Clone, Debug, PartialEq, ThisError)]
 /// Errors related to low level spi helpers
-pub(crate) enum Error {
+pub enum Error {
     #[error("Ioctl command failed for {0} operation: {1}")]
     IoctlFailure(&'static str, IoError),
     #[error("Failed to open spi controller")]
     DeviceOpenFailed,
 }
 
-/// SPI definitions
-pub(crate) struct SpiTransReq {
+/// A transfer request of the guest: `trans_len` bytes clocked both ways.
+/// `tx_buf` is what the guest sends (empty: nothing to send), `rx_buf`,
+/// when not empty, is filled with what it receives.
+pub struct SpiTransReq {
     pub tx_buf: Vec<u8>,
     pub rx_buf: Vec<u8>,
     pub trans_len: u32,
@@ -45,6 +47,23 @@ pub(crate) struct SpiTransReq {
     pub rx_nbits: u8,
     pub word_delay_usecs: u8,
     pub cs_id: u8,
+}
+
+/// A failed transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferError;
+
+/// Trait that represents an SPI controller the backend serves: the host's
+/// (`SpiController`), or any other implementation of a library user.
+pub trait SpiBus: Send + Sync + 'static {
+    /// The controller's virtio configuration space. Requests are checked
+    /// against it before `transfer` gets them.
+    fn config(&self) -> &VirtioSpiConfig;
+
+    /// Performs `reqs`, all the requests the guest queued at once, in order.
+    /// A request with a non-empty `rx_buf` gets it filled. An error fails
+    /// all of them.
+    fn transfer(&self, reqs: &mut [SpiTransReq]) -> std::result::Result<(), TransferError>;
 }
 
 /// Trait that represents a SPI Device.
@@ -499,10 +518,6 @@ impl<D: SpiDevice> SpiController<D> {
         self.hold_cs = hold_cs;
     }
 
-    pub(crate) fn config(&self) -> &VirtioSpiConfig {
-        &self.config
-    }
-
     pub(crate) fn transfer(&self, reqs: &mut [SpiTransReq]) -> Result<()> {
         let mut msgs: Vec<SpiIocTransfer> = Vec::with_capacity(reqs.len());
         let mut tx_buf_ptr: *mut u8;
@@ -586,125 +601,128 @@ impl<D: SpiDevice> SpiController<D> {
 
         Ok(())
     }
+}
 
-    pub(crate) fn check_trans_params(
-        &self,
-        reqs: &mut [SpiTransReq],
-        param_stat: &mut Vec<bool>,
-    ) -> bool {
-        let mut reqs_valid: bool = true;
-        let mut trans_params_valid: bool;
+impl<D: SpiDevice + Send + Sync + 'static> SpiBus for SpiController<D> {
+    fn config(&self) -> &VirtioSpiConfig {
+        &self.config
+    }
 
-        for req in reqs {
-            trans_params_valid = true;
+    fn transfer(&self, reqs: &mut [SpiTransReq]) -> std::result::Result<(), TransferError> {
+        SpiController::transfer(self, reqs).map_err(|_| TransferError)
+    }
+}
 
-            if self.config.cs_max_number < req.cs_id {
-                trans_params_valid = false;
-            }
+/// Checks each of `reqs` against `config`: its verdict goes to `param_stat`.
+/// True if all of them are valid.
+pub(crate) fn check_trans_params(
+    config: &VirtioSpiConfig,
+    reqs: &mut [SpiTransReq],
+    param_stat: &mut Vec<bool>,
+) -> bool {
+    let mut reqs_valid: bool = true;
+    let mut trans_params_valid: bool;
 
-            if (self.config.bits_per_word_mask != 0)
-                && ((1 << (req.bits_per_word - 1)) & self.config.bits_per_word_mask.to_native())
-                    == 0
-            {
-                println!(
-                    "cuihaixu: self.config.bits_per_word_mask {}",
-                    self.config.bits_per_word_mask.to_native()
-                );
-                trans_params_valid = false;
-            }
+    for req in reqs {
+        trans_params_valid = true;
 
-            if ((self.config.tx_nbits_supported & ConfigNbits::DUAL.bits()) == 0
-                && req.tx_nbits == 2)
-                || ((self.config.tx_nbits_supported & ConfigNbits::QUAD.bits()) == 0
-                    && req.tx_nbits == 4)
-                || ((self.config.tx_nbits_supported & ConfigNbits::OCTAL.bits()) == 0
-                    && req.tx_nbits == 8)
-                || ((req.tx_nbits != 0)
-                    && (req.tx_nbits != 1)
-                    && (req.tx_nbits != 2)
-                    && (req.tx_nbits != 4)
-                    && (req.tx_nbits != 8))
-            {
-                trans_params_valid = false;
-            }
-
-            if ((self.config.rx_nbits_supported & ConfigNbits::DUAL.bits()) == 0
-                && req.rx_nbits == 2)
-                || ((self.config.rx_nbits_supported & ConfigNbits::QUAD.bits()) == 0
-                    && req.rx_nbits == 4)
-                || ((self.config.rx_nbits_supported & ConfigNbits::OCTAL.bits()) == 0
-                    && req.rx_nbits == 8)
-                || ((req.rx_nbits != 0)
-                    && (req.rx_nbits != 1)
-                    && (req.rx_nbits != 2)
-                    && (req.rx_nbits != 4)
-                    && (req.rx_nbits != 8))
-            {
-                trans_params_valid = false;
-            }
-
-            if (req.mode & ReqMode::CPHA.bits() == 0)
-                && (self.config.mode_func_supported.to_native() & ConfigMode::CPHA_0.bits() == 0)
-            {
-                trans_params_valid = false;
-            }
-
-            if (req.mode & ReqMode::CPHA.bits() == ReqMode::CPHA.bits())
-                && (self.config.mode_func_supported.to_native() & ConfigMode::CPHA_1.bits() == 0)
-            {
-                trans_params_valid = false;
-            }
-
-            if (req.mode & ReqMode::CPOL.bits() == 0)
-                && (self.config.mode_func_supported.to_native() & ConfigMode::CPOL_0.bits() == 0)
-            {
-                trans_params_valid = false;
-            }
-
-            if (req.mode & ReqMode::CPOL.bits() == ReqMode::CPOL.bits())
-                && (self.config.mode_func_supported.to_native() & ConfigMode::CPOL_1.bits() == 0)
-            {
-                trans_params_valid = false;
-            }
-
-            if (req.mode & ReqMode::CS_HIGH.bits() == ReqMode::CS_HIGH.bits())
-                && (self.config.mode_func_supported.to_native() & ConfigMode::CS_HIGH.bits() == 0)
-            {
-                trans_params_valid = false;
-            }
-
-            if (req.mode & ReqMode::LSB_FIRST.bits() == ReqMode::LSB_FIRST.bits())
-                && (self.config.mode_func_supported.to_native() & ConfigMode::LSB.bits() == 0)
-            {
-                trans_params_valid = false;
-            }
-
-            if (req.mode & ReqMode::LOOP.bits() == ReqMode::LOOP.bits())
-                && (self.config.mode_func_supported.to_native() & ConfigMode::LOOP.bits() == 0)
-            {
-                println!("reach here???");
-                println!(
-                    "cuihaixu: self.config.mode_func_supported.to_native {}",
-                    self.config.mode_func_supported.to_native()
-                );
-                println!("cuihaixu {}", ConfigMode::LOOP.bits());
-                trans_params_valid = false;
-            }
-
-            if (self.config.max_freq_hz != 0)
-                && (req.speed_hz > self.config.max_freq_hz.to_native())
-            {
-                trans_params_valid = false;
-            }
-
-            param_stat.push(trans_params_valid);
-            if !trans_params_valid {
-                reqs_valid = false;
-            }
+        if config.cs_max_number < req.cs_id {
+            trans_params_valid = false;
         }
 
-        reqs_valid
+        if (config.bits_per_word_mask != 0)
+            && ((1 << (req.bits_per_word - 1)) & config.bits_per_word_mask.to_native()) == 0
+        {
+            println!(
+                "cuihaixu: config.bits_per_word_mask {}",
+                config.bits_per_word_mask.to_native()
+            );
+            trans_params_valid = false;
+        }
+
+        if ((config.tx_nbits_supported & ConfigNbits::DUAL.bits()) == 0 && req.tx_nbits == 2)
+            || ((config.tx_nbits_supported & ConfigNbits::QUAD.bits()) == 0 && req.tx_nbits == 4)
+            || ((config.tx_nbits_supported & ConfigNbits::OCTAL.bits()) == 0 && req.tx_nbits == 8)
+            || ((req.tx_nbits != 0)
+                && (req.tx_nbits != 1)
+                && (req.tx_nbits != 2)
+                && (req.tx_nbits != 4)
+                && (req.tx_nbits != 8))
+        {
+            trans_params_valid = false;
+        }
+
+        if ((config.rx_nbits_supported & ConfigNbits::DUAL.bits()) == 0 && req.rx_nbits == 2)
+            || ((config.rx_nbits_supported & ConfigNbits::QUAD.bits()) == 0 && req.rx_nbits == 4)
+            || ((config.rx_nbits_supported & ConfigNbits::OCTAL.bits()) == 0 && req.rx_nbits == 8)
+            || ((req.rx_nbits != 0)
+                && (req.rx_nbits != 1)
+                && (req.rx_nbits != 2)
+                && (req.rx_nbits != 4)
+                && (req.rx_nbits != 8))
+        {
+            trans_params_valid = false;
+        }
+
+        if (req.mode & ReqMode::CPHA.bits() == 0)
+            && (config.mode_func_supported.to_native() & ConfigMode::CPHA_0.bits() == 0)
+        {
+            trans_params_valid = false;
+        }
+
+        if (req.mode & ReqMode::CPHA.bits() == ReqMode::CPHA.bits())
+            && (config.mode_func_supported.to_native() & ConfigMode::CPHA_1.bits() == 0)
+        {
+            trans_params_valid = false;
+        }
+
+        if (req.mode & ReqMode::CPOL.bits() == 0)
+            && (config.mode_func_supported.to_native() & ConfigMode::CPOL_0.bits() == 0)
+        {
+            trans_params_valid = false;
+        }
+
+        if (req.mode & ReqMode::CPOL.bits() == ReqMode::CPOL.bits())
+            && (config.mode_func_supported.to_native() & ConfigMode::CPOL_1.bits() == 0)
+        {
+            trans_params_valid = false;
+        }
+
+        if (req.mode & ReqMode::CS_HIGH.bits() == ReqMode::CS_HIGH.bits())
+            && (config.mode_func_supported.to_native() & ConfigMode::CS_HIGH.bits() == 0)
+        {
+            trans_params_valid = false;
+        }
+
+        if (req.mode & ReqMode::LSB_FIRST.bits() == ReqMode::LSB_FIRST.bits())
+            && (config.mode_func_supported.to_native() & ConfigMode::LSB.bits() == 0)
+        {
+            trans_params_valid = false;
+        }
+
+        if (req.mode & ReqMode::LOOP.bits() == ReqMode::LOOP.bits())
+            && (config.mode_func_supported.to_native() & ConfigMode::LOOP.bits() == 0)
+        {
+            println!("reach here???");
+            println!(
+                "cuihaixu: config.mode_func_supported.to_native {}",
+                config.mode_func_supported.to_native()
+            );
+            println!("cuihaixu {}", ConfigMode::LOOP.bits());
+            trans_params_valid = false;
+        }
+
+        if (config.max_freq_hz != 0) && (req.speed_hz > config.max_freq_hz.to_native()) {
+            trans_params_valid = false;
+        }
+
+        param_stat.push(trans_params_valid);
+        if !trans_params_valid {
+            reqs_valid = false;
+        }
     }
+
+    reqs_valid
 }
 
 #[cfg(test)]
@@ -1063,7 +1081,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(false);
 
-        assert!(spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1087,7 +1109,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(true);
 
-        assert!(!spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(!check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(!param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1111,7 +1137,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(true);
 
-        assert!(!spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(!check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(!param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1135,7 +1165,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(true);
 
-        assert!(!spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(!check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(!param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1176,7 +1210,11 @@ pub(crate) mod tests {
         reqs.push(trans_header2);
         param_stats.push(false);
 
-        assert!(!spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(!check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(param_stats.pop().unwrap());
         assert!(!param_stats.pop().unwrap());
 
@@ -1202,7 +1240,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(false);
 
-        assert!(!spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(!check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(!param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1225,7 +1267,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(false);
 
-        assert!(spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1250,7 +1296,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(true);
 
-        assert!(spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1273,7 +1323,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(true);
 
-        assert!(!spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(!check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(!param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1298,7 +1352,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(true);
 
-        assert!(spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1321,7 +1379,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(true);
 
-        assert!(!spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(!check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(!param_stats.pop().unwrap());
 
         reqs.pop();
@@ -1346,7 +1408,11 @@ pub(crate) mod tests {
         reqs.push(trans_header);
         param_stats.push(true);
 
-        assert!(spi_dummy_ctrl.check_trans_params(&mut reqs, &mut param_stats));
+        assert!(check_trans_params(
+            spi_dummy_ctrl.config(),
+            &mut reqs,
+            &mut param_stats
+        ));
         assert!(param_stats.pop().unwrap());
 
         reqs.pop();
