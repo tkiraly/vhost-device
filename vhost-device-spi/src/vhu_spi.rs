@@ -39,7 +39,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ThisError)]
 /// Errors related to vhost-device-spi daemon.
-pub(crate) enum Error {
+pub enum Error {
     #[error("TX length  {0} and RX length {1} don't match")]
     TxRxTrnasLenNotEqual(u32, u32),
     #[error("TX length and RX length are both zero")]
@@ -116,26 +116,26 @@ unsafe impl ByteValued for VirtioSpiTransferResult {}
 /// Virtio SPI Configuration
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 #[repr(C)]
-pub(crate) struct VirtioSpiConfig {
-    pub(crate) cs_max_number: u8,
-    pub(crate) cs_change_supported: u8,
-    pub(crate) tx_nbits_supported: u8,
-    pub(crate) rx_nbits_supported: u8,
-    pub(crate) bits_per_word_mask: Le32,
-    pub(crate) mode_func_supported: Le32,
-    pub(crate) max_freq_hz: Le32,
-    pub(crate) max_word_delay_ns: Le32,
-    pub(crate) max_cs_setup_ns: Le32,
-    pub(crate) max_cs_hold_ns: Le32,
-    pub(crate) max_cs_inactive_ns: Le32,
+pub struct VirtioSpiConfig {
+    pub cs_max_number: u8,
+    pub cs_change_supported: u8,
+    pub tx_nbits_supported: u8,
+    pub rx_nbits_supported: u8,
+    pub bits_per_word_mask: Le32,
+    pub mode_func_supported: Le32,
+    pub max_freq_hz: Le32,
+    pub max_word_delay_ns: Le32,
+    pub max_cs_setup_ns: Le32,
+    pub max_cs_hold_ns: Le32,
+    pub max_cs_inactive_ns: Le32,
 }
 
 // SAFETY: The layout of the structure is fixed and can be initialized by
 // reading its content from byte array.
 unsafe impl ByteValued for VirtioSpiConfig {}
 
-pub(crate) struct VhostUserSpiBackend<D: SpiDevice> {
-    spi_ctrl: Arc<SpiController<D>>,
+pub struct VhostUserSpiBackend<B: SpiBus> {
+    spi_ctrl: Arc<B>,
     event_idx: bool,
     exit_consumer: EventConsumer,
     exit_notifier: EventNotifier,
@@ -144,8 +144,8 @@ pub(crate) struct VhostUserSpiBackend<D: SpiDevice> {
 
 type SpiDescriptorChain = DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap<()>>>;
 
-impl<D: SpiDevice> VhostUserSpiBackend<D> {
-    pub fn new(spi_ctrl: Arc<SpiController<D>>) -> Result<Self> {
+impl<B: SpiBus> VhostUserSpiBackend<B> {
+    pub fn new(spi_ctrl: Arc<B>) -> Result<Self> {
         let (exit_consumer, exit_notifier) = new_event_consumer_and_notifier(EventFlag::NONBLOCK)
             .map_err(|_| Error::EventFdFailed)?;
         Ok(VhostUserSpiBackend {
@@ -267,10 +267,7 @@ impl<D: SpiDevice> VhostUserSpiBackend<D> {
 
         let mut req_param_stat = Vec::with_capacity(requests.len());
 
-        if !self
-            .spi_ctrl
-            .check_trans_params(&mut reqs, &mut req_param_stat)
-        {
+        if !check_trans_params(self.spi_ctrl.config(), &mut reqs, &mut req_param_stat) {
             for (i, desc_chain) in requests.iter().enumerate() {
                 let mut len = size_of::<VirtioSpiTransferResult>() as u32;
                 let mem = atomic_mem.memory();
@@ -406,7 +403,7 @@ impl<D: SpiDevice> VhostUserSpiBackend<D> {
 }
 
 /// VhostUserBackendMut trait methods
-impl<D: 'static + SpiDevice + Sync + Send> VhostUserBackendMut for VhostUserSpiBackend<D> {
+impl<B: SpiBus> VhostUserBackendMut for VhostUserSpiBackend<B> {
     type Vring = VringRwLock;
     type Bitmap = ();
 
